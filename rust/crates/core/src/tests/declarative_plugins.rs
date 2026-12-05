@@ -41,6 +41,8 @@ const SETTINGS_FIXTURE: &str = contract_file!("fixtures/settings/settings.plugin
 const BACKEND_FIXTURE: &str = contract_file!("fixtures/backend/backend.plugin.json");
 const WORKSPACE_BACKEND_FIXTURE: &str =
     contract_file!("fixtures/backend/backend-workspace.plugin.json");
+const RECENT_PROJECTS_IMPORT_FIXTURE: &str =
+    contract_file!("fixtures/backend/recent-projects-import.plugin.json");
 const FUNCTION_EXPORTER_FIXTURE: &str =
     contract_file!("fixtures/backend/plugin-functions-exporter.plugin.json");
 const FUNCTION_CALLER_FIXTURE: &str =
@@ -102,6 +104,7 @@ fn fixture(name: &str) -> Value {
         "settings.plugin.json" => SETTINGS_FIXTURE,
         "backend.plugin.json" => BACKEND_FIXTURE,
         "backend-workspace.plugin.json" => WORKSPACE_BACKEND_FIXTURE,
+        "recent-projects-import.plugin.json" => RECENT_PROJECTS_IMPORT_FIXTURE,
         "plugin-functions-exporter.plugin.json" => FUNCTION_EXPORTER_FIXTURE,
         "plugin-functions-caller.plugin.json" => FUNCTION_CALLER_FIXTURE,
         "debug-adapter.plugin.json" => DEBUG_ADAPTER_FIXTURE,
@@ -142,6 +145,7 @@ fn contract_fixtures_and_official_plugins_validate() {
         PUBLISHER_BUNDLED_FIXTURE,
         BACKEND_FIXTURE,
         WORKSPACE_BACKEND_FIXTURE,
+        RECENT_PROJECTS_IMPORT_FIXTURE,
         FUNCTION_EXPORTER_FIXTURE,
         FUNCTION_CALLER_FIXTURE,
         DEBUG_ADAPTER_FIXTURE,
@@ -1037,6 +1041,43 @@ fn workspace_backend_is_planned_with_its_version_and_workspace_service() {
     assert_eq!(without_backend["error"]["code"], "plugin.api.unsupported");
     assert_eq!(without_backend["error"]["field"], "requires.backend");
     assert_eq!(hosted(json!({ "backend": [0] }))["status"], "ok");
+}
+
+/// `workspace.recentProjects.read` and `.write` are host-method permissions of
+/// the backend (plan API-05): the launch plan grants list, edit and setCapacity
+/// plus the message methods the confirmation flow uses, and the permissions
+/// without a backend are refused because no process would ever exercise them.
+#[test]
+fn recent_projects_permissions_grant_the_methods_to_the_backend() {
+    let outcome = validate(fixture("recent-projects-import.plugin.json"));
+    assert_eq!(outcome["status"], "ok", "{outcome}");
+    let launch = language_server_launch_plan_command(json!({
+        "manifest": fixture("recent-projects-import.plugin.json"),
+        "backend": true,
+        "request": {
+            "pluginDirectory": "/plugins/recent-projects-import",
+            "stateDirectory": "/state/recent-projects-import",
+            "architecture": "arm64"
+        },
+    }))
+    .expect("payload is well formed");
+    assert_eq!(launch["status"], "ok", "{launch}");
+    let services = launch["plan"]["backend"]["hostServices"]
+        .as_array()
+        .unwrap();
+    assert!(services.contains(&json!("lithe/host/workspace/recentProjects.list")));
+    assert!(services.contains(&json!("lithe/host/workspace/recentProjects.edit")));
+    assert!(services.contains(&json!("lithe/host/workspace/recentProjects.setCapacity")));
+    assert!(services.contains(&json!("lithe/host/window/showInformation")));
+
+    // Without a backend process the manifest is refused: `requires.backend`
+    // no longer matches a declaration, and the host-method permission check
+    // in permissions.rs is the second line of the same rule.
+    let mut without_backend = fixture("recent-projects-import.plugin.json");
+    without_backend.as_object_mut().unwrap().remove("backend");
+    let outcome = validate(without_backend);
+    assert_eq!(outcome["status"], "rejected", "{outcome}");
+    assert_eq!(outcome["error"]["field"], "requires.backend");
 }
 
 /// An exporting plugin is sorted by function ID and starts for a call without

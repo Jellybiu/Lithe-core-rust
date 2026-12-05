@@ -13,6 +13,11 @@ pub(crate) fn is_command_id(value: &str) -> bool {
         })
 }
 
+/// A field that, when present, must be a boolean; absent is allowed.
+fn optional_bool(params: &serde_json::Map<String, Value>, key: &str) -> bool {
+    params.get(key).is_none_or(Value::is_boolean)
+}
+
 pub(crate) fn check_host_params(
     rule: HostParams,
     params: Option<&Value>,
@@ -63,6 +68,8 @@ pub(crate) fn check_host_params(
             "parentOperationID",
         ],
         HostParams::KeymapSnapshot { chunk: false } => &["snapshotID", "providerID"],
+        HostParams::RecentProjectsEdit => &["operations", "dryRun"],
+        HostParams::RecentProjectsSetCapacity => &["capacity", "dryRun"],
         HostParams::KeymapSnapshot { chunk: true } => &[
             "snapshotID",
             "providerID",
@@ -326,6 +333,32 @@ pub(crate) fn check_host_params(
             if !opaque_id("snapshotID") || !provider || !valid_chunk {
                 return Err(invalid(
                     "Snapshot source parameters are malformed or exceed their bounds.",
+                ));
+            }
+        }
+        HostParams::RecentProjectsEdit => {
+            let operations = params
+                .get("operations")
+                .and_then(Value::as_array)
+                .filter(|operations| !operations.is_empty());
+            if operations.is_none() || !optional_bool(params, "dryRun") {
+                return Err(invalid(
+                    "`operations` is a non-empty array and `dryRun`, when present, is a boolean.",
+                ));
+            }
+            // The shape of each operation and the total path bound are the
+            // reducer's to enforce; the host forwards the batch unchanged.
+        }
+        HostParams::RecentProjectsSetCapacity => {
+            let capacity = params
+                .get("capacity")
+                .and_then(Value::as_u64)
+                .filter(|capacity| {
+                    *capacity >= 1 && *capacity <= MAX_RECENT_PROJECT_CAPACITY as u64
+                });
+            if capacity.is_none() || !optional_bool(params, "dryRun") {
+                return Err(invalid(
+                    "`capacity` is 1-200 and `dryRun`, when present, is a boolean.",
                 ));
             }
         }

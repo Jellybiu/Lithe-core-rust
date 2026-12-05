@@ -940,6 +940,65 @@ impl Workspace {
         }
     }
 
+    /// Reads the welcome screen's recent projects list and retention capacity.
+    /// Permission `workspace.recentProjects.read`, a method grant of its own.
+    /// A remote entry carries only its display name, no connection route.
+    pub fn recent_projects_list(&self) -> Result<RecentProjectsList, SdkError> {
+        recent_projects_list(
+            &self
+                .host
+                .request(methods::WORKSPACE_RECENT_PROJECTS_LIST, json!({}))?,
+        )
+    }
+
+    /// Applies a batch of edits to the recent projects list: `{ added, removed }`.
+    /// Permission `workspace.recentProjects.write`. The batch is atomic and
+    /// applies to the latest list; `dry_run` computes without saving or
+    /// publishing. `operations` is a non-empty array of `upsert`, `remove`,
+    /// `setPinned` and `setTags` objects.
+    pub fn recent_projects_edit(
+        &self,
+        operations: &[RecentProjectsOperation],
+        dry_run: bool,
+    ) -> Result<RecentProjectsChange, SdkError> {
+        if operations.is_empty() {
+            return Err(SdkError::new(
+                "sdk.host.invalidParams",
+                "operations is a non-empty array of recent project edits.",
+            ));
+        }
+        let operations: Vec<Value> = operations
+            .iter()
+            .map(RecentProjectsOperation::to_value)
+            .collect();
+        recent_projects_change(&self.host.request(
+            methods::WORKSPACE_RECENT_PROJECTS_EDIT,
+            json!({ "operations": operations, "dryRun": dry_run }),
+        )?)
+    }
+
+    /// Sets the unpinned retention capacity (1-200): `{ capacity, removed }`.
+    /// Permission `workspace.recentProjects.write`. Lowering trims the unpinned
+    /// projects beyond the limit; `dry_run` computes without saving or
+    /// publishing. Pass [`RecentProjectsList::default_capacity`] to restore the
+    /// default.
+    pub fn recent_projects_set_capacity(
+        &self,
+        capacity: usize,
+        dry_run: bool,
+    ) -> Result<RecentProjectsCapacity, SdkError> {
+        if capacity == 0 || capacity > MAX_RECENT_PROJECT_CAPACITY {
+            return Err(SdkError::new(
+                "sdk.host.invalidParams",
+                "capacity is 1-200.",
+            ));
+        }
+        recent_projects_capacity(&self.host.request(
+            methods::WORKSPACE_RECENT_PROJECTS_SET_CAPACITY,
+            json!({ "capacity": capacity, "dryRun": dry_run }),
+        )?)
+    }
+
     /// `params`: `resource, cursor?, limit?`.
     pub fn read_directory(
         &self,
@@ -1122,6 +1181,244 @@ fn host_folders(result: &Value) -> Result<Vec<HostFolder>, SdkError> {
             }
         })
         .collect()
+}
+
+/// Largest unpinned retention capacity a set-capacity call may name.
+const MAX_RECENT_PROJECT_CAPACITY: usize = 200;
+
+/// Longest path one upsert entry may name, in UTF-8 bytes.
+const MAX_RECENT_PROJECT_PATH_BYTES: usize = 4096;
+
+/// One dated local entry of an `upsert` operation: a local path on the machine
+/// that runs Lithe and when the source tool last opened it, in Unix milliseconds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecentProjectEntry {
+    path: String,
+    last_opened_at: i64,
+}
+
+impl RecentProjectEntry {
+    /// A non-empty path of at most 4096 UTF-8 bytes without NUL, and a
+    /// non-negative millisecond time.
+    pub fn new(path: impl Into<String>, last_opened_at: i64) -> Result<Self, SdkError> {
+        let path = path.into();
+        if path.is_empty()
+            || path.len() > MAX_RECENT_PROJECT_PATH_BYTES
+            || path.contains('\0')
+            || last_opened_at < 0
+        {
+            return Err(SdkError::new(
+                "sdk.host.invalidParams",
+                "A recent project entry is a 1-4096 byte path without NUL and a non-negative millisecond time.",
+            ));
+        }
+        Ok(Self {
+            path,
+            last_opened_at,
+        })
+    }
+
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub fn last_opened_at(&self) -> i64 {
+        self.last_opened_at
+    }
+
+    fn to_value(&self) -> Value {
+        json!({ "path": self.path, "lastOpenedAt": self.last_opened_at })
+    }
+}
+
+/// One operation of [`Workspace::recent_projects_edit`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecentProjectsOperation {
+    /// Merge dated local entries, keeping the newer time and current metadata.
+    Upsert(Vec<RecentProjectEntry>),
+    /// Drop local paths or remote identities.
+    Remove(Vec<String>),
+    /// Set the pin of an existing project.
+    SetPinned { path: String, pinned: bool },
+    /// Replace the tags of an existing project.
+    SetTags { path: String, tags: Vec<String> },
+}
+
+impl RecentProjectsOperation {
+    fn to_value(&self) -> Value {
+        match self {
+            Self::Upsert(entries) => {
+                let entries: Vec<Value> =
+                    entries.iter().map(RecentProjectEntry::to_value).collect();
+                json!({ "op": "upsert", "entries": entries })
+            }
+            Self::Remove(paths) => json!({ "op": "remove", "paths": paths }),
+            Self::SetPinned { path, pinned } => {
+                json!({ "op": "setPinned", "path": path, "pinned": pinned })
+            }
+            Self::SetTags { path, tags } => json!({ "op": "setTags", "path": path, "tags": tags }),
+        }
+    }
+}
+
+/// One entry of [`RecentProjectsList`]. A remote project carries only its
+/// display name in [`remote_name`](Self::remote_name), no connection route.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecentProject {
+    path: String,
+    last_opened_at: i64,
+    pinned: bool,
+    tags: Vec<String>,
+    remote_name: Option<String>,
+}
+
+impl RecentProject {
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+    pub fn last_opened_at(&self) -> i64 {
+        self.last_opened_at
+    }
+    pub fn pinned(&self) -> bool {
+        self.pinned
+    }
+    pub fn tags(&self) -> &[String] {
+        &self.tags
+    }
+    pub fn remote_name(&self) -> Option<&str> {
+        self.remote_name.as_deref()
+    }
+}
+
+/// The answer of [`Workspace::recent_projects_list`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecentProjectsList {
+    capacity: usize,
+    default_capacity: usize,
+    entries: Vec<RecentProject>,
+}
+
+impl RecentProjectsList {
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+    pub fn default_capacity(&self) -> usize {
+        self.default_capacity
+    }
+    pub fn entries(&self) -> &[RecentProject] {
+        &self.entries
+    }
+}
+
+/// The answer of [`Workspace::recent_projects_edit`]: paths newly retained and
+/// paths no longer retained after the batch and the cap.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecentProjectsChange {
+    added: Vec<String>,
+    removed: Vec<String>,
+}
+
+impl RecentProjectsChange {
+    pub fn added(&self) -> &[String] {
+        &self.added
+    }
+    pub fn removed(&self) -> &[String] {
+        &self.removed
+    }
+}
+
+/// The answer of [`Workspace::recent_projects_set_capacity`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecentProjectsCapacity {
+    capacity: usize,
+    removed: Vec<String>,
+}
+
+impl RecentProjectsCapacity {
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+    pub fn removed(&self) -> &[String] {
+        &self.removed
+    }
+}
+
+fn recent_projects_path_list(
+    result: &Value,
+    key: &str,
+    method: &str,
+) -> Result<Vec<String>, SdkError> {
+    let invalid = || {
+        SdkError::new(
+            "sdk.host.invalidResult",
+            format!("The host answered {method} without a `{key}` path list."),
+        )
+    };
+    result[key]
+        .as_array()
+        .ok_or_else(invalid)?
+        .iter()
+        .map(|path| path.as_str().map(str::to_string).ok_or_else(invalid))
+        .collect()
+}
+
+fn recent_projects_list(result: &Value) -> Result<RecentProjectsList, SdkError> {
+    let invalid = || {
+        SdkError::new(
+            "sdk.host.invalidResult",
+            "The host answered recentProjects.list without capacity, defaultCapacity and entries.",
+        )
+    };
+    let capacity = result["capacity"].as_u64().ok_or_else(invalid)? as usize;
+    let default_capacity = result["defaultCapacity"].as_u64().ok_or_else(invalid)? as usize;
+    let entries = result["entries"].as_array().ok_or_else(invalid)?;
+    let mut parsed = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let path = entry["path"].as_str().ok_or_else(invalid)?.to_string();
+        let last_opened_at = entry["lastOpenedAt"].as_i64().unwrap_or(0);
+        let pinned = entry["pinned"].as_bool().unwrap_or(false);
+        let tags = entry["tags"]
+            .as_array()
+            .map(|tags| {
+                tags.iter()
+                    .filter_map(|t| t.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let remote_name = entry["remote"]["name"].as_str().map(str::to_string);
+        parsed.push(RecentProject {
+            path,
+            last_opened_at,
+            pinned,
+            tags,
+            remote_name,
+        });
+    }
+    Ok(RecentProjectsList {
+        capacity,
+        default_capacity,
+        entries: parsed,
+    })
+}
+
+fn recent_projects_change(result: &Value) -> Result<RecentProjectsChange, SdkError> {
+    Ok(RecentProjectsChange {
+        added: recent_projects_path_list(result, "added", "recentProjects.edit")?,
+        removed: recent_projects_path_list(result, "removed", "recentProjects.edit")?,
+    })
+}
+
+fn recent_projects_capacity(result: &Value) -> Result<RecentProjectsCapacity, SdkError> {
+    let capacity = result["capacity"].as_u64().ok_or_else(|| {
+        SdkError::new(
+            "sdk.host.invalidResult",
+            "The host answered recentProjects.setCapacity without capacity and removed.",
+        )
+    })? as usize;
+    Ok(RecentProjectsCapacity {
+        capacity,
+        removed: recent_projects_path_list(result, "removed", "recentProjects.setCapacity")?,
+    })
 }
 
 /// `[{ rootID, path }]` of a `local` context's folders.

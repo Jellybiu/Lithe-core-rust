@@ -166,6 +166,149 @@ public final class Host {
     }
 
     /**
+     * One dated local entry of an {@code upsert} operation: a local path on the
+     * machine that runs Lithe and when the source tool last opened it, in Unix
+     * milliseconds.
+     */
+    public static final class RecentProjectEntry {
+        private final String path;
+        private final long lastOpenedAt;
+
+        /** A non-empty path of at most 4096 UTF-8 bytes without NUL, and a non-negative time. */
+        public RecentProjectEntry(String path, long lastOpenedAt) {
+            if (path == null || path.isEmpty()
+                    || path.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 4096
+                    || path.indexOf('\0') >= 0 || lastOpenedAt < 0) {
+                throw new PluginSdkError("sdk.host.invalidParams",
+                        "A recent project entry is a 1-4096 byte path without NUL and a non-negative millisecond time.");
+            }
+            this.path = path;
+            this.lastOpenedAt = lastOpenedAt;
+        }
+
+        public String path() {
+            return path;
+        }
+
+        public long lastOpenedAt() {
+            return lastOpenedAt;
+        }
+
+        Map<String, Object> toMap() {
+            Map<String, Object> value = new LinkedHashMap<>();
+            value.put("path", path);
+            value.put("lastOpenedAt", lastOpenedAt);
+            return value;
+        }
+    }
+
+    /**
+     * The answer of {@link Workspace#recentProjectsEdit}: the paths newly
+     * retained and the paths no longer retained after the batch and the cap.
+     */
+    public static final class RecentProjectsChange {
+        private final List<String> added;
+        private final List<String> removed;
+
+        RecentProjectsChange(List<String> added, List<String> removed) {
+            this.added = added;
+            this.removed = removed;
+        }
+
+        public List<String> added() {
+            return added;
+        }
+
+        public List<String> removed() {
+            return removed;
+        }
+    }
+
+    /** The answer of {@link Workspace#recentProjectsSetCapacity}. */
+    public static final class RecentProjectsCapacity {
+        private final int capacity;
+        private final List<String> removed;
+
+        RecentProjectsCapacity(int capacity, List<String> removed) {
+            this.capacity = capacity;
+            this.removed = removed;
+        }
+
+        public int capacity() {
+            return capacity;
+        }
+
+        public List<String> removed() {
+            return removed;
+        }
+    }
+
+    /**
+     * One entry of {@link RecentProjectsList}. A remote project carries only
+     * its display name in {@link #remoteName()}, no connection route.
+     */
+    public static final class RecentProject {
+        private final String path;
+        private final long lastOpenedAt;
+        private final boolean pinned;
+        private final List<String> tags;
+        private final String remoteName;
+
+        RecentProject(String path, long lastOpenedAt, boolean pinned, List<String> tags, String remoteName) {
+            this.path = path;
+            this.lastOpenedAt = lastOpenedAt;
+            this.pinned = pinned;
+            this.tags = tags;
+            this.remoteName = remoteName;
+        }
+
+        public String path() {
+            return path;
+        }
+
+        public long lastOpenedAt() {
+            return lastOpenedAt;
+        }
+
+        public boolean pinned() {
+            return pinned;
+        }
+
+        public List<String> tags() {
+            return tags;
+        }
+
+        public String remoteName() {
+            return remoteName;
+        }
+    }
+
+    /** The answer of {@link Workspace#recentProjectsList}. */
+    public static final class RecentProjectsList {
+        private final int capacity;
+        private final int defaultCapacity;
+        private final List<RecentProject> entries;
+
+        RecentProjectsList(int capacity, int defaultCapacity, List<RecentProject> entries) {
+            this.capacity = capacity;
+            this.defaultCapacity = defaultCapacity;
+            this.entries = entries;
+        }
+
+        public int capacity() {
+            return capacity;
+        }
+
+        public int defaultCapacity() {
+            return defaultCapacity;
+        }
+
+        public List<RecentProject> entries() {
+            return entries;
+        }
+    }
+
+    /**
      * A root of a context as a process started for it names its working
      * directory, from {@link Workspace#processRoots}: {@link #path()} for a
      * {@code local} context, {@link #hostPath()} for a {@code remote} one. The
@@ -474,6 +617,54 @@ public final class Host {
                 return failed(error);
             }
             return channel.request(Protocol.HOST_WORKSPACE_GET_HOST_PATHS, message, scope).thenApply(Host::hostFolders);
+        }
+
+        /**
+         * Reads the welcome screen's recent projects list and retention
+         * capacity. A remote entry carries only its display name. It needs the
+         * {@code workspace.recentProjects.read} permission, a method grant of
+         * its own.
+         */
+        public CompletableFuture<RecentProjectsList> recentProjectsList() {
+            return channel.request(Protocol.HOST_WORKSPACE_RECENT_PROJECTS_LIST, new LinkedHashMap<String, Object>(), scope)
+                    .thenApply(Host::recentProjectsList);
+        }
+
+        /**
+         * Applies a non-empty batch of operations ({@code upsert},
+         * {@code remove}, {@code setPinned}, {@code setTags}) to the latest
+         * list, atomically; {@code dryRun} computes without saving or
+         * publishing. It needs the {@code workspace.recentProjects.write}
+         * permission. Each operation is a map such as
+         * {@code Map.of("op", "upsert", "entries", ...)}.
+         */
+        public CompletableFuture<RecentProjectsChange> recentProjectsEdit(List<Map<String, Object>> operations, boolean dryRun) {
+            if (operations == null || operations.isEmpty()) {
+                return failed(new PluginSdkError("sdk.host.invalidParams", "operations is a non-empty array of recent project edits."));
+            }
+            Map<String, Object> params = new LinkedHashMap<>();
+            params.put("operations", new ArrayList<Object>(operations));
+            params.put("dryRun", dryRun);
+            return channel.request(Protocol.HOST_WORKSPACE_RECENT_PROJECTS_EDIT, params, scope)
+                    .thenApply(Host::recentProjectsChange);
+        }
+
+        /**
+         * Sets the unpinned retention capacity (1-200); {@code dryRun} computes
+         * without saving or publishing. Lowering trims the unpinned projects
+         * beyond the limit. Pass {@link RecentProjectsList#defaultCapacity()} to
+         * restore the default. It needs the
+         * {@code workspace.recentProjects.write} permission.
+         */
+        public CompletableFuture<RecentProjectsCapacity> recentProjectsSetCapacity(int capacity, boolean dryRun) {
+            if (capacity < 1 || capacity > 200) {
+                return failed(new PluginSdkError("sdk.host.invalidParams", "capacity is 1-200."));
+            }
+            Map<String, Object> params = new LinkedHashMap<>();
+            params.put("capacity", capacity);
+            params.put("dryRun", dryRun);
+            return channel.request(Protocol.HOST_WORKSPACE_RECENT_PROJECTS_SET_CAPACITY, params, scope)
+                    .thenApply(Host::recentProjectsCapacity);
         }
 
         /**
@@ -944,6 +1135,76 @@ public final class Host {
     private static PluginSdkError invalidHostPaths() {
         return new PluginSdkError("sdk.host.invalidResult",
                 "The host answered getHostPaths without folders of a root ID and an absolute host path.");
+    }
+
+    /** {@code { capacity, defaultCapacity, entries }} of a list answer. */
+    private static RecentProjectsList recentProjectsList(Object result) {
+        Map<?, ?> object = result instanceof Map ? (Map<?, ?>) result : null;
+        Object capacity = object == null ? null : object.get("capacity");
+        Object defaultCapacity = object == null ? null : object.get("defaultCapacity");
+        Object entries = object == null ? null : object.get("entries");
+        if (!(capacity instanceof Number) || !(defaultCapacity instanceof Number) || !(entries instanceof List)) {
+            throw invalidRecentProjects("recentProjects.list without capacity, defaultCapacity and entries.");
+        }
+        List<RecentProject> parsed = new ArrayList<>();
+        for (Object item : (List<?>) entries) {
+            Map<?, ?> entry = item instanceof Map ? (Map<?, ?>) item : null;
+            Object path = entry == null ? null : entry.get("path");
+            if (!(path instanceof String)) {
+                throw invalidRecentProjects("recentProjects.list with a malformed entry.");
+            }
+            Object time = entry.get("lastOpenedAt");
+            Object pinned = entry.get("pinned");
+            List<String> tags = entry.get("tags") instanceof List ? stringList((List<?>) entry.get("tags"), "recentProjects.list") : Collections.emptyList();
+            String remoteName = null;
+            if (entry.get("remote") instanceof Map) {
+                Object name = ((Map<?, ?>) entry.get("remote")).get("name");
+                if (name instanceof String) {
+                    remoteName = (String) name;
+                }
+            }
+            parsed.add(new RecentProject((String) path, time instanceof Number ? ((Number) time).longValue() : 0,
+                    Boolean.TRUE.equals(pinned), tags, remoteName));
+        }
+        return new RecentProjectsList(((Number) capacity).intValue(), ((Number) defaultCapacity).intValue(),
+                Collections.unmodifiableList(parsed));
+    }
+
+    /** {@code { added, removed }} of an edit answer. */
+    private static RecentProjectsChange recentProjectsChange(Object result) {
+        Map<?, ?> object = result instanceof Map ? (Map<?, ?>) result : null;
+        Object added = object == null ? null : object.get("added");
+        Object removed = object == null ? null : object.get("removed");
+        if (!(added instanceof List) || !(removed instanceof List)) {
+            throw invalidRecentProjects("recentProjects.edit without added and removed path lists.");
+        }
+        return new RecentProjectsChange(stringList((List<?>) added, "recentProjects.edit"), stringList((List<?>) removed, "recentProjects.edit"));
+    }
+
+    /** {@code { capacity, removed }} of a setCapacity answer. */
+    private static RecentProjectsCapacity recentProjectsCapacity(Object result) {
+        Map<?, ?> object = result instanceof Map ? (Map<?, ?>) result : null;
+        Object capacity = object == null ? null : object.get("capacity");
+        Object removed = object == null ? null : object.get("removed");
+        if (!(capacity instanceof Number) || !(removed instanceof List)) {
+            throw invalidRecentProjects("recentProjects.setCapacity without capacity and removed.");
+        }
+        return new RecentProjectsCapacity(((Number) capacity).intValue(), stringList((List<?>) removed, "recentProjects.setCapacity"));
+    }
+
+    private static List<String> stringList(List<?> items, String method) {
+        List<String> answer = new ArrayList<>(items.size());
+        for (Object item : items) {
+            if (!(item instanceof String)) {
+                throw invalidRecentProjects(method + " with a non-string path.");
+            }
+            answer.add((String) item);
+        }
+        return Collections.unmodifiableList(answer);
+    }
+
+    private static PluginSdkError invalidRecentProjects(String detail) {
+        return new PluginSdkError("sdk.host.invalidResult", "The host answered " + detail);
     }
 
     /** {@code [{ rootID, path }]} of a {@code local} context's folders. */

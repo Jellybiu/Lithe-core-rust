@@ -73,6 +73,9 @@ export const HOST_METHODS = Object.freeze({
   workspaceGetContext: 'lithe/host/workspace/getContext',
   workspaceGetFolders: 'lithe/host/workspace/getFolders',
   workspaceGetHostPaths: 'lithe/host/workspace/getHostPaths',
+  workspaceRecentProjectsList: 'lithe/host/workspace/recentProjects.list',
+  workspaceRecentProjectsEdit: 'lithe/host/workspace/recentProjects.edit',
+  workspaceRecentProjectsSetCapacity: 'lithe/host/workspace/recentProjects.setCapacity',
   workspaceReadDirectory: 'lithe/host/workspace/readDirectory',
   workspaceStat: 'lithe/host/workspace/stat',
   workspaceReadFile: 'lithe/host/workspace/readFile',
@@ -241,6 +244,8 @@ export const LIMITS = Object.freeze({
   maxCredentialSecretBytes: 16 * 1024,
   maxPendingHostRequests: 16,
   maxHostPathRoots: 256,
+  maxRecentProjectCapacity: 200,
+  maxRecentProjectPathBytes: 4096,
   // The relay's bounds are Core's to enforce; the SDK only names them.
   relayDefaultTimeoutMilliseconds: 60000,
   relayMaxTimeoutMilliseconds: 600000,

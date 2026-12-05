@@ -657,6 +657,62 @@ class HostTest {
     }
 
     @Test
+    void recentProjectsMethodsRoundTripAndKeepTheirBounds() {
+        Backend backend = Backend.create(null, null);
+        TestHost host = session(backend);
+        Host.Workspace workspace = backend.host().workspace();
+        Set<Object> taken = new HashSet<>();
+
+        // list: a remote entry carries only its display name.
+        CompletableFuture<Host.RecentProjectsList> askingList = workspace.recentProjectsList();
+        Map<String, Object> listRequest = nextRequest(host, Protocol.HOST_WORKSPACE_RECENT_PROJECTS_LIST, taken);
+        assertEquals(map(), listRequest.get("params"));
+        host.send(map("id", listRequest.get("id"), "result", map(
+                "capacity", 20L, "defaultCapacity", 20L,
+                "entries", Arrays.asList(
+                        map("path", "/projects/atlas", "lastOpenedAt", 3L, "pinned", true, "tags", Arrays.asList("work")),
+                        map("path", "remote:ssh:1:abc", "lastOpenedAt", 2L, "remote", map("name", "dev-box", "connectionId", "secret"))))));
+        Host.RecentProjectsList list = value(askingList);
+        assertEquals(20, list.capacity());
+        assertEquals(2, list.entries().size());
+        assertEquals("dev-box", list.entries().get(1).remoteName());
+
+        // edit: operations and dryRun reach the host.
+        List<Map<String, Object>> operations = Arrays.asList(map("op", "upsert",
+                "entries", Arrays.asList(map("path", "/projects/atlas", "lastOpenedAt", 3L))));
+        CompletableFuture<Host.RecentProjectsChange> askingEdit = workspace.recentProjectsEdit(operations, true);
+        Map<String, Object> editRequest = nextRequest(host, Protocol.HOST_WORKSPACE_RECENT_PROJECTS_EDIT, taken);
+        assertEquals(map("operations", operations, "dryRun", true), editRequest.get("params"));
+        host.send(map("id", editRequest.get("id"), "result",
+                map("added", Arrays.asList("/projects/atlas"), "removed", Arrays.asList())));
+        Host.RecentProjectsChange change = value(askingEdit);
+        assertEquals(Arrays.asList("/projects/atlas"), change.added());
+
+        // An empty batch and out-of-range capacity fail locally.
+        int before = host.messages().size();
+        assertEquals("sdk.host.invalidParams", code(workspace.recentProjectsEdit(Arrays.asList(), false)));
+        assertEquals("sdk.host.invalidParams", code(workspace.recentProjectsSetCapacity(0, false)));
+        assertEquals("sdk.host.invalidParams", code(workspace.recentProjectsSetCapacity(201, false)));
+        assertEquals(before, host.messages().size());
+
+        // setCapacity: capacity and removed round-trip.
+        CompletableFuture<Host.RecentProjectsCapacity> askingCap = workspace.recentProjectsSetCapacity(5, true);
+        Map<String, Object> capRequest = nextRequest(host, Protocol.HOST_WORKSPACE_RECENT_PROJECTS_SET_CAPACITY, taken);
+        assertEquals(map("capacity", 5L, "dryRun", true), capRequest.get("params"));
+        host.send(map("id", capRequest.get("id"), "result", map("capacity", 5L, "removed", Arrays.asList("/projects/gone"))));
+        Host.RecentProjectsCapacity capacity = value(askingCap);
+        assertEquals(5, capacity.capacity());
+        assertEquals(Arrays.asList("/projects/gone"), capacity.removed());
+
+        // A malformed list answer is refused.
+        CompletableFuture<Host.RecentProjectsList> askingBad = workspace.recentProjectsList();
+        Map<String, Object> badRequest = nextRequest(host, Protocol.HOST_WORKSPACE_RECENT_PROJECTS_LIST, taken);
+        host.send(map("id", badRequest.get("id"), "result", map()));
+        assertEquals("sdk.host.invalidResult", code(askingBad));
+        host.close();
+    }
+
+    @Test
     void processRootsReadsALocalContextAndAsksTheHostOnlyForARemoteOne() {
         Backend backend = Backend.create(null, null);
         TestHost host = session(backend);

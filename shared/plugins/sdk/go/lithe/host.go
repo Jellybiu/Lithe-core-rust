@@ -934,6 +934,96 @@ func (w *Workspace) GetHostPaths(context WorkspaceContext, rootIDs ...string) ([
 	return hostFolders(result)
 }
 
+// RecentProjectEntry is one dated local entry of an upsert operation: a local
+// path on the machine that runs Lithe and when the source tool last opened it,
+// in Unix milliseconds.
+type RecentProjectEntry struct {
+	Path         string `json:"path"`
+	LastOpenedAt int64  `json:"lastOpenedAt"`
+}
+
+// RecentProject is one entry of [Workspace.RecentProjectsList]. A remote
+// project carries only its display name in RemoteName, no connection route.
+type RecentProject struct {
+	Path         string   `json:"path"`
+	LastOpenedAt int64    `json:"lastOpenedAt"`
+	Pinned       bool     `json:"pinned"`
+	Tags         []string `json:"tags"`
+	RemoteName   string   `json:"-"`
+}
+
+// RecentProjectsList is the answer of [Workspace.RecentProjectsList].
+type RecentProjectsList struct {
+	Capacity        int             `json:"capacity"`
+	DefaultCapacity int             `json:"defaultCapacity"`
+	Entries         []RecentProject `json:"entries"`
+}
+
+// RecentProjectsChange is the answer of [Workspace.RecentProjectsEdit]: the
+// paths newly retained and the paths no longer retained after the batch.
+type RecentProjectsChange struct {
+	Added   []string `json:"added"`
+	Removed []string `json:"removed"`
+}
+
+// RecentProjectsCapacity is the answer of [Workspace.RecentProjectsSetCapacity].
+type RecentProjectsCapacity struct {
+	Capacity int      `json:"capacity"`
+	Removed  []string `json:"removed"`
+}
+
+// RecentProjectsList reads the welcome screen's recent projects list and
+// retention capacity. It needs the workspace.recentProjects.read permission,
+// a method grant of its own, so check
+// Supports("lithe/host/workspace/recentProjects.list") first. A remote entry
+// carries only its display name.
+func (w *Workspace) RecentProjectsList() (RecentProjectsList, error) {
+	result, err := w.host.request(methodRecentProjectsList, map[string]any{})
+	if err != nil {
+		return RecentProjectsList{}, err
+	}
+	return recentProjectsList(result)
+}
+
+// RecentProjectsEdit applies a non-empty batch of operations (upsert, remove,
+// setPinned, setTags) to the latest list, atomically; dryRun computes without
+// saving or publishing. It needs the workspace.recentProjects.write
+// permission. operations is a slice of operation objects, for example
+// map[string]any{"op": "upsert", "entries": []RecentProjectEntry{...}}.
+func (w *Workspace) RecentProjectsEdit(operations []any, dryRun bool) (RecentProjectsChange, error) {
+	if len(operations) == 0 {
+		return RecentProjectsChange{}, newSdkError("sdk.host.invalidParams", "operations is a non-empty array of recent project edits.")
+	}
+	result, err := w.host.request(methodRecentProjectsEdit, map[string]any{"operations": operations, "dryRun": dryRun})
+	if err != nil {
+		return RecentProjectsChange{}, err
+	}
+	var change RecentProjectsChange
+	if err := decodeRecentProjects(result, &change); err != nil {
+		return RecentProjectsChange{}, err
+	}
+	return change, nil
+}
+
+// RecentProjectsSetCapacity sets the unpinned retention capacity (1-200);
+// dryRun computes without saving or publishing. Lowering trims the unpinned
+// projects beyond the limit. Pass RecentProjectsList.DefaultCapacity to
+// restore the default. It needs the workspace.recentProjects.write permission.
+func (w *Workspace) RecentProjectsSetCapacity(capacity int, dryRun bool) (RecentProjectsCapacity, error) {
+	if capacity < 1 || capacity > 200 {
+		return RecentProjectsCapacity{}, newSdkError("sdk.host.invalidParams", "capacity is 1-200.")
+	}
+	result, err := w.host.request(methodRecentProjectsSetCapacity, map[string]any{"capacity": capacity, "dryRun": dryRun})
+	if err != nil {
+		return RecentProjectsCapacity{}, err
+	}
+	var answer RecentProjectsCapacity
+	if err := decodeRecentProjects(result, &answer); err != nil {
+		return RecentProjectsCapacity{}, err
+	}
+	return answer, nil
+}
+
 // ProcessRoot is a root of a context as a process started for it names its
 // working directory: Path for a local context, HostPath for a remote one.
 // The other one is empty.
@@ -1006,6 +1096,57 @@ func hostFolders(result any) ([]HostFolder, error) {
 
 func invalidHostPaths() *SdkError {
 	return newSdkError("sdk.host.invalidResult", "The host answered getHostPaths without folders of a root ID and an absolute host path.")
+}
+
+// recentProjectsList reads { capacity, defaultCapacity, entries } of a list
+// answer; a remote entry keeps only its display name.
+func recentProjectsList(result any) (RecentProjectsList, error) {
+	invalid := func() *SdkError {
+		return newSdkError("sdk.host.invalidResult", "The host answered recentProjects.list without capacity, defaultCapacity and entries.")
+	}
+	capacity, okC := unsignedInteger(field(result, "capacity"))
+	defaultCapacity, okD := unsignedInteger(field(result, "defaultCapacity"))
+	items, okE := field(result, "entries").([]any)
+	if !okC || !okD || !okE {
+		return RecentProjectsList{}, invalid()
+	}
+	list := RecentProjectsList{Capacity: int(capacity), DefaultCapacity: int(defaultCapacity), Entries: make([]RecentProject, len(items))}
+	for i, item := range items {
+		path, ok := field(item, "path").(string)
+		if !ok {
+			return RecentProjectsList{}, invalid()
+		}
+		entry := RecentProject{Path: path}
+		if time, ok := integer(field(item, "lastOpenedAt")); ok {
+			entry.LastOpenedAt = time
+		}
+		entry.Pinned, _ = field(item, "pinned").(bool)
+		if tags, ok := field(item, "tags").([]any); ok {
+			for _, tag := range tags {
+				if s, ok := tag.(string); ok {
+					entry.Tags = append(entry.Tags, s)
+				}
+			}
+		}
+		if remote, ok := field(item, "remote").(map[string]any); ok {
+			entry.RemoteName, _ = remote["name"].(string)
+		}
+		list.Entries[i] = entry
+	}
+	return list, nil
+}
+
+// decodeRecentProjects decodes an edit or setCapacity answer into a typed
+// result, refusing a malformed shape.
+func decodeRecentProjects(result any, into any) error {
+	data, err := json.Marshal(result)
+	if err != nil {
+		return newSdkError("sdk.host.invalidResult", "The host answered recentProjects with an unreadable result.")
+	}
+	if err := json.Unmarshal(data, into); err != nil {
+		return newSdkError("sdk.host.invalidResult", "The host answered recentProjects without the expected fields.")
+	}
+	return nil
 }
 
 // localFolders reads [{ rootID, path }] of a local context's folders.

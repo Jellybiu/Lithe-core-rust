@@ -71,8 +71,10 @@ pub use error::{
 };
 pub use host::{
     Browser, Clipboard, Credentials, Documents, Editor, Event, Functions, Host, HostFolder,
-    HostPath, Network, Output, Preview, ProcessRoot, Progress, StatusBar, Subscription,
-    Subscriptions, Terminal, Tests, Views, Window, Workspace, WorkspaceContext,
+    HostPath, Network, Output, Preview, ProcessRoot, Progress, RecentProject, RecentProjectEntry,
+    RecentProjectsCapacity, RecentProjectsChange, RecentProjectsList, RecentProjectsOperation,
+    StatusBar, Subscription, Subscriptions, Terminal, Tests, Views, Window, Workspace,
+    WorkspaceContext,
 };
 pub use process::{ProcessOutput, RunError, RunOptions};
 pub use protocol::{is_command_id, is_credential_key, is_function_id, is_plugin_error_code};

@@ -926,6 +926,102 @@ fn host_path_root_ids_core_refuses_fail_locally_and_the_answer_holds_host_paths(
 }
 
 #[test]
+fn recent_projects_methods_round_trip_and_keep_their_bounds() {
+    use lithe_plugin_sdk::{RecentProjectEntry, RecentProjectsOperation};
+    let backend = Backend::new("test-backend");
+    let host = backend.handle().host();
+    let mut session = Session::start(backend);
+
+    // list: a remote entry carries only its display name.
+    let asking = {
+        let host = host.clone();
+        background(move || host.workspace().recent_projects_list())
+    };
+    let request = session.take("lithe/host/workspace/recentProjects.list");
+    assert_eq!(&request["params"], &json!({}));
+    session.reply(
+        &request,
+        json!({ "capacity": 20, "defaultCapacity": 20, "entries": [
+            { "path": "/projects/atlas", "lastOpenedAt": 3, "pinned": true, "tags": ["work"] },
+            { "path": "remote:ssh:1:abc", "lastOpenedAt": 2, "pinned": false, "tags": [],
+              "remote": { "name": "dev-box" } }
+        ]}),
+    );
+    let list = done(&asking).unwrap();
+    assert_eq!(list.capacity(), 20);
+    assert_eq!(list.default_capacity(), 20);
+    assert_eq!(list.entries().len(), 2);
+    assert_eq!(list.entries()[0].tags(), ["work"]);
+    assert_eq!(list.entries()[1].remote_name(), Some("dev-box"));
+
+    // edit: the operations and dryRun reach the host; the answer is added/removed.
+    let operations = vec![RecentProjectsOperation::Upsert(vec![
+        RecentProjectEntry::new("/projects/atlas", 3).unwrap(),
+    ])];
+    let asking = {
+        let (host, operations) = (host.clone(), operations.clone());
+        background(move || host.workspace().recent_projects_edit(&operations, true))
+    };
+    let request = session.take("lithe/host/workspace/recentProjects.edit");
+    assert_eq!(
+        &request["params"],
+        &json!({
+            "operations": [{"op": "upsert", "entries": [{"path": "/projects/atlas", "lastOpenedAt": 3}]}],
+            "dryRun": true
+        })
+    );
+    session.reply(
+        &request,
+        json!({ "added": ["/projects/atlas"], "removed": [] }),
+    );
+    let change = done(&asking).unwrap();
+    assert_eq!(change.added(), ["/projects/atlas"]);
+
+    // An empty batch and an out-of-range capacity fail locally.
+    assert_eq!(
+        code(host.workspace().recent_projects_edit(&[], false)),
+        "sdk.host.invalidParams"
+    );
+    assert_eq!(
+        code(host.workspace().recent_projects_set_capacity(0, false)),
+        "sdk.host.invalidParams"
+    );
+    assert_eq!(
+        code(host.workspace().recent_projects_set_capacity(201, false)),
+        "sdk.host.invalidParams"
+    );
+    session.host.assert_quiet();
+
+    // setCapacity: capacity and removed round-trip.
+    let asking = {
+        let host = host.clone();
+        background(move || host.workspace().recent_projects_set_capacity(5, true))
+    };
+    let request = session.take("lithe/host/workspace/recentProjects.setCapacity");
+    assert_eq!(
+        &request["params"],
+        &json!({ "capacity": 5, "dryRun": true })
+    );
+    session.reply(
+        &request,
+        json!({ "capacity": 5, "removed": ["/projects/gone"] }),
+    );
+    let capacity = done(&asking).unwrap();
+    assert_eq!(capacity.capacity(), 5);
+    assert_eq!(capacity.removed(), ["/projects/gone"]);
+
+    // A malformed answer is refused.
+    let asking = {
+        let host = host.clone();
+        background(move || host.workspace().recent_projects_list())
+    };
+    let request = session.take("lithe/host/workspace/recentProjects.list");
+    session.reply(&request, json!({}));
+    assert_eq!(code(done(&asking)), "sdk.host.invalidResult");
+    session.close();
+}
+
+#[test]
 fn process_roots_reads_a_local_context_and_asks_the_host_only_for_a_remote_one() {
     let backend = Backend::new("test-backend");
     let host = backend.handle().host();

@@ -289,6 +289,41 @@ export function createHost(channel, callSignal, parentOperationId) {
       getFolders: async (context, options) =>
         request(HOST_METHODS.workspaceGetFolders, { context: contextReference(context) }, options),
       getHostPaths,
+      /**
+       * Reads the welcome screen's recent projects list and retention
+       * capacity: `{ capacity, defaultCapacity, entries }`. A remote entry
+       * carries only `remote: { name }`. Permission
+       * `workspace.recentProjects.read`, a method grant of its own.
+       */
+      recentProjectsList: async (options) =>
+        recentProjectsList(await request(HOST_METHODS.workspaceRecentProjectsList, {}, options)),
+      /**
+       * Applies a non-empty batch of operations (`upsert`, `remove`,
+       * `setPinned`, `setTags`) to the latest list, atomically; answers
+       * `{ added, removed }`. `dryRun` computes without saving or publishing.
+       * Permission `workspace.recentProjects.write`.
+       */
+      recentProjectsEdit: async (operations, dryRun, options) => {
+        if (!Array.isArray(operations) || operations.length === 0) {
+          throw new PluginSdkError('sdk.host.invalidParams', 'operations is a non-empty array of recent project edits.');
+        }
+        return recentProjectsChange(
+          await request(HOST_METHODS.workspaceRecentProjectsEdit, { operations, dryRun: !!dryRun }, options),
+        );
+      },
+      /**
+       * Sets the unpinned retention capacity (1-200); answers
+       * `{ capacity, removed }`. `dryRun` computes without saving or
+       * publishing. Permission `workspace.recentProjects.write`.
+       */
+      recentProjectsSetCapacity: async (capacity, dryRun, options) => {
+        if (!Number.isInteger(capacity) || capacity < 1 || capacity > LIMITS.maxRecentProjectCapacity) {
+          throw new PluginSdkError('sdk.host.invalidParams', 'capacity is 1-200.');
+        }
+        return recentProjectsCapacity(
+          await request(HOST_METHODS.workspaceRecentProjectsSetCapacity, { capacity, dryRun: !!dryRun }, options),
+        );
+      },
       processRoots: async (context, options) => {
         const kind = context?.authority?.kind;
         if (kind === 'local') return { folders: localFolders(context.folders) };
@@ -508,6 +543,62 @@ function localFolders(folders) {
     throw new PluginSdkError('sdk.host.invalidContext', "A local context's folders each carry a rootID and a path.");
   }
   return folders.map(({ rootID, path }) => ({ rootID, path }));
+}
+
+/** `{ capacity, defaultCapacity, entries }` of a list answer; a remote entry keeps only its name. */
+function recentProjectsList(result) {
+  const entries = result?.entries;
+  if (
+    !Number.isInteger(result?.capacity) ||
+    !Number.isInteger(result?.defaultCapacity) ||
+    !Array.isArray(entries)
+  ) {
+    throw new PluginSdkError(
+      'sdk.host.invalidResult',
+      'The host answered recentProjects.list without capacity, defaultCapacity and entries.',
+    );
+  }
+  return {
+    capacity: result.capacity,
+    defaultCapacity: result.defaultCapacity,
+    entries: entries.map((entry) => ({
+      path: entry.path,
+      lastOpenedAt: entry.lastOpenedAt ?? 0,
+      pinned: !!entry.pinned,
+      tags: Array.isArray(entry.tags) ? [...entry.tags] : [],
+      remote: entry.remote ? { name: entry.remote.name } : undefined,
+    })),
+  };
+}
+
+function recentProjectsPathList(result, key, method) {
+  const value = result?.[key];
+  if (!Array.isArray(value) || !value.every((path) => typeof path === 'string')) {
+    throw new PluginSdkError(
+      'sdk.host.invalidResult',
+      `The host answered ${method} without a ${key} path list.`,
+    );
+  }
+  return [...value];
+}
+
+/** `{ added, removed }` of an edit answer. */
+function recentProjectsChange(result) {
+  return {
+    added: recentProjectsPathList(result, 'added', 'recentProjects.edit'),
+    removed: recentProjectsPathList(result, 'removed', 'recentProjects.edit'),
+  };
+}
+
+/** `{ capacity, removed }` of a setCapacity answer. */
+function recentProjectsCapacity(result) {
+  if (!Number.isInteger(result?.capacity)) {
+    throw new PluginSdkError(
+      'sdk.host.invalidResult',
+      'The host answered recentProjects.setCapacity without capacity and removed.',
+    );
+  }
+  return { capacity: result.capacity, removed: recentProjectsPathList(result, 'removed', 'recentProjects.setCapacity') };
 }
 
 function checkCredentialKey(key) {

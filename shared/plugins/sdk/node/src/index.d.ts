@@ -99,6 +99,52 @@ export interface LocalFolder {
   path: string;
 }
 
+/**
+ * One dated local entry of an `upsert` operation: a local path on the machine
+ * that runs Lithe and when the source tool last opened it, in Unix milliseconds.
+ */
+export interface RecentProjectEntry {
+  path: string;
+  lastOpenedAt: number;
+}
+
+/** One entry of `workspace.recentProjectsList`. A remote project carries only
+ * its display name in `remote.name`, no connection route. */
+export interface RecentProject {
+  path: string;
+  lastOpenedAt: number;
+  pinned: boolean;
+  tags: string[];
+  remote?: { name: string };
+}
+
+/** The answer of `workspace.recentProjectsList`. */
+export interface RecentProjectsList {
+  capacity: number;
+  defaultCapacity: number;
+  entries: RecentProject[];
+}
+
+/** The answer of `workspace.recentProjectsEdit`: paths newly retained and
+ * paths no longer retained after the batch and the host's capacity. */
+export interface RecentProjectsChange {
+  added: string[];
+  removed: string[];
+}
+
+/** The answer of `workspace.recentProjectsSetCapacity`. */
+export interface RecentProjectsCapacity {
+  capacity: number;
+  removed: string[];
+}
+
+/** One operation of `workspace.recentProjectsEdit`. */
+export type RecentProjectsOperation =
+  | { op: 'upsert'; entries: RecentProjectEntry[] }
+  | { op: 'remove'; paths: string[] }
+  | { op: 'setPinned'; path: string; pinned: boolean }
+  | { op: 'setTags'; path: string; tags: string[] };
+
 /** One open workspace in one window. */
 export interface WorkspaceContext extends ContextReference {
   name: string;
@@ -290,6 +336,31 @@ export interface Host {
       params?: { rootIDs?: string[] },
       options?: HostRequestOptions,
     ): Promise<{ folders: HostFolder[] }>;
+    /**
+     * Reads the welcome screen's recent projects list and retention capacity.
+     * A remote entry carries only its display name. Permission
+     * `workspace.recentProjects.read`, a method grant of its own.
+     */
+    recentProjectsList(options?: HostRequestOptions): Promise<RecentProjectsList>;
+    /**
+     * Applies a non-empty batch of operations to the latest list, atomically;
+     * `dryRun` computes without saving or publishing. Permission
+     * `workspace.recentProjects.write`.
+     */
+    recentProjectsEdit(
+      operations: RecentProjectsOperation[],
+      dryRun?: boolean,
+      options?: HostRequestOptions,
+    ): Promise<RecentProjectsChange>;
+    /**
+     * Sets the unpinned retention capacity (1-200); `dryRun` computes without
+     * saving or publishing. Permission `workspace.recentProjects.write`.
+     */
+    recentProjectsSetCapacity(
+      capacity: number,
+      dryRun?: boolean,
+      options?: HostRequestOptions,
+    ): Promise<RecentProjectsCapacity>;
     /**
      * The path a process uses for each root of a full context: `path` of a
      * `local` context, without asking the host, or `hostPath` from
@@ -1174,6 +1245,8 @@ export const LIMITS: Readonly<{
   maxCredentialSecretBytes: number;
   maxPendingHostRequests: number;
   maxHostPathRoots: number;
+  maxRecentProjectCapacity: number;
+  maxRecentProjectPathBytes: number;
   relayDefaultTimeoutMilliseconds: number;
   relayMaxTimeoutMilliseconds: number;
   maxParentOperationIdBytes: number;

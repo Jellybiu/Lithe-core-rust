@@ -65,6 +65,9 @@ public final class Protocol {
     public static final String HOST_WORKSPACE_GET_CONTEXT = "lithe/host/workspace/getContext";
     public static final String HOST_WORKSPACE_GET_FOLDERS = "lithe/host/workspace/getFolders";
     public static final String HOST_WORKSPACE_GET_HOST_PATHS = "lithe/host/workspace/getHostPaths";
+    public static final String HOST_WORKSPACE_RECENT_PROJECTS_LIST = "lithe/host/workspace/recentProjects.list";
+    public static final String HOST_WORKSPACE_RECENT_PROJECTS_EDIT = "lithe/host/workspace/recentProjects.edit";
+    public static final String HOST_WORKSPACE_RECENT_PROJECTS_SET_CAPACITY = "lithe/host/workspace/recentProjects.setCapacity";
     public static final String HOST_WORKSPACE_READ_DIRECTORY = "lithe/host/workspace/readDirectory";
     public static final String HOST_WORKSPACE_STAT = "lithe/host/workspace/stat";
     public static final String HOST_WORKSPACE_READ_FILE = "lithe/host/workspace/readFile";

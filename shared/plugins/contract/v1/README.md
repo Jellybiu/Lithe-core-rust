@@ -7745,6 +7745,9 @@ notifications.
 | `lithe/host/workspace/getContext` | `{ context: { contextID, generation } }` | `<context>` | `workspace.metadata` |
 | `lithe/host/workspace/getFolders` | `{ context: { contextID, generation } }` | `{ folders: [<folder>] }` | `workspace.metadata` |
 | `lithe/host/workspace/getHostPaths` | `{ context: { contextID, generation }, rootIDs?: [<rootID>] }` | `{ folders: [{ rootID, hostPath }] }` | `workspace.metadata`, as a method grant of its own |
+| `lithe/host/workspace/recentProjects.list` | none or `{}` | `{ capacity, defaultCapacity, entries: [<entry>] }` | `workspace.recentProjects.read`, as a method grant of its own |
+| `lithe/host/workspace/recentProjects.edit` | `{ operations: [<op>], dryRun? }` | `{ added: [<path>], removed: [<path>] }` | `workspace.recentProjects.write`, as a method grant of its own |
+| `lithe/host/workspace/recentProjects.setCapacity` | `{ capacity, dryRun? }` | `{ capacity, removed: [<path>] }` | `workspace.recentProjects.write`, as a method grant of its own |
 
 - Core answers `getCapabilities` itself; `protocolVersion` is the negotiated `litheFunctions` version. `services` maps each service the
   session may use (the implicit `host`, `subscriptions`, and `commands`, and
@@ -7838,6 +7841,54 @@ notifications.
   create nothing, so listing many windows leaves no directories behind.
   `${stateDir}` is the plugin-wide state. Both survive disabling and
   updating the plugin and are deleted when it is uninstalled.
+- The `recentProjects` methods let a plugin read and manage the welcome
+  screen's recent projects list. The host owns the list, its ordering,
+  deduplication, capacity and persistence; the plugin never reads or writes
+  the host's history store. All three are grants of their own, not part of the
+  `workspace` service: a host that does not serve one leaves it out of
+  `getCapabilities`, and the service grant alone is
+  `plugin.host.permissionDenied`. Both permissions require a `backend`
+  declaration. Reading exposes the user's whole list, so read and write are
+  separate permissions the install confirmation shows apart. No version
+  changes: the methods are discovered through `getCapabilities`; a host
+  without a handler answers `plugin.host.unavailable`, and a Core that does
+  not know a permission refuses the manifest at install with
+  `plugin.permission.unknown`.
+  - `recentProjects.list` takes no options and answers `{ capacity,
+    defaultCapacity, entries }`. `capacity` is the current unpinned retention
+    limit and `defaultCapacity` the value that restores the default (20).
+    `entries` are in welcome-screen order, pinned first. Each entry carries
+    `path`, `lastOpenedAt`, `pinned` and `tags`; a remote project carries
+    `remote: { name }` only — its display name, never the connection ID, SSH
+    fingerprint, WSL or container route.
+  - `recentProjects.edit` applies `{ operations, dryRun? }`. `operations` is a
+    non-empty array of `upsert` (`entries: [{ path, lastOpenedAt }]`, local
+    absolute paths only), `remove` (`paths`, local paths or remote
+    identities), `setPinned` (`path, pinned`) and `setTags` (`path, tags`, at
+    most 16 labels of at most 64 bytes). The whole batch is atomic: every
+    operation runs in order on the latest list, then ordering and capacity
+    apply once, so an early operation is never trimmed before a later
+    `setPinned` names it. A path already listed keeps the newer time and its
+    pin and tags on `upsert`; `remove`, `setPinned` and `setTags` ignore a path
+    the list does not hold. A plugin cannot create a remote project: `upsert`
+    refuses a `remote:` identity, and an existing remote project only accepts
+    `remove`, `setPinned` and `setTags`. The total paths across all operations
+    is at most 1024, and the request obeys `hostRequestBytes`. `dryRun: true`
+    computes the same `{ added, removed }` without saving or publishing.
+  - `recentProjects.setCapacity` takes `{ capacity, dryRun? }` with `capacity`
+    1-200; pass `defaultCapacity` from `list` to restore the default. It
+    answers `{ capacity, removed }`. Lowering the limit trims the unpinned
+    projects beyond it at once (pinned projects are unaffected) and the host
+    discards their metadata, so a plugin should preview with `dryRun` and let
+    the user confirm the `removed` paths first. The host persists the value
+    and uses it for every recent-projects reduction; the change reaches every
+    window. `dryRun: true` computes without saving or publishing.
+  - The list is global to the application, not per workspace: the requests
+    name no context, and a save reaches every window through the host's own
+    history publication. A storage failure is `plugin.host.failed`; the host
+    writes atomically, so a failure leaves the previous list. An unknown
+    top-level option is `plugin.host.unsupportedOption` naming the option; a
+    malformed request is `plugin.host.invalidParams`.
 - A page call may name its context: `lsp.functionRequest.context`
   (`{ contextID, generation }`) reaches the backend as
   `params.context` of `lithe/function/invoke`. A malformed reference is

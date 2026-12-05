@@ -113,7 +113,7 @@
           "languageServer.request",
           "documents.contentProvider",
           "documents.save",
-          "workspace.files.write", "window.input", "views.refresh", "output.write", "window.progress", "statusBar.write", "clipboard.read", "clipboard.write", "workspace.reveal", "workspace.directoryMarks", "network.request", "agents.run", "agents.native", "agents.sessions.read", "agents.usage.read", "agents.configuration"] }
+          "workspace.files.write", "window.input", "views.refresh", "output.write", "window.progress", "statusBar.write", "clipboard.read", "clipboard.write", "workspace.reveal", "workspace.directoryMarks", "workspace.recentProjects.read", "workspace.recentProjects.write", "network.request", "agents.run", "agents.native", "agents.sessions.read", "agents.usage.read", "agents.configuration"] }
     },
     "activationEvents": {
       "type": "array",

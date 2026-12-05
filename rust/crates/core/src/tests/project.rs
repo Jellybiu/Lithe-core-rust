@@ -2326,6 +2326,76 @@ fn recent_projects_default_capacity_keeps_the_newest_unpinned_projects() {
 }
 
 #[test]
+fn recent_projects_edit_batch_applies_atomically_before_trimming() {
+    use serde_json::json;
+    // Capacity 1: upsert two new paths and pin the older one in the same batch.
+    // The pin must survive even though the older path would otherwise be trimmed.
+    let result = call(
+        "workspace.recentProjects.reduce",
+        json!({"entries": [], "capacity": 1, "action": {"kind": "edit", "operations": [
+            {"op": "upsert", "entries": [{"path": "/new", "lastOpenedAt": 2}, {"path": "/old", "lastOpenedAt": 1}]},
+            {"op": "setPinned", "path": "/old", "pinned": true}
+        ]}}),
+    );
+    assert_eq!(result["ok"], true, "{result}");
+    let entries = result["data"]["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2, "{result}");
+    assert_eq!(entries[0]["path"], "/old");
+    assert_eq!(entries[0]["pinned"], true);
+    assert_eq!(entries[1]["path"], "/new");
+}
+
+#[test]
+fn recent_projects_edit_batch_removes_and_retags() {
+    use serde_json::json;
+    let entries = json!([
+        {"path": "/a", "lastOpenedAt": 3},
+        {"path": "/b", "lastOpenedAt": 2},
+        {"path": "/c", "lastOpenedAt": 1}
+    ]);
+    let result = call(
+        "workspace.recentProjects.reduce",
+        json!({"entries": entries, "action": {"kind": "edit", "operations": [
+            {"op": "remove", "paths": ["/c"]},
+            {"op": "setTags", "path": "/a", "tags": ["work"]}
+        ]}}),
+    );
+    assert_eq!(result["ok"], true, "{result}");
+    let kept = result["data"]["entries"].as_array().unwrap();
+    assert_eq!(kept.len(), 2);
+    assert_eq!(kept[0]["tags"], json!(["work"]));
+    assert_eq!(result["data"]["removed"], json!(["/c"]));
+}
+
+#[test]
+fn recent_projects_edit_upsert_cannot_create_a_remote_project() {
+    use serde_json::json;
+    let result = call(
+        "workspace.recentProjects.reduce",
+        json!({"entries": [], "action": {"kind": "edit", "operations": [
+            {"op": "upsert", "entries": [{"path": "remote:ssh:1:abc", "lastOpenedAt": 1}]}
+        ]}}),
+    );
+    assert_eq!(result["ok"], false, "{result}");
+}
+
+#[test]
+fn recent_projects_edit_needs_operations_and_bounds_total_paths() {
+    use serde_json::json;
+    let empty = call(
+        "workspace.recentProjects.reduce",
+        json!({"entries": [], "action": {"kind": "edit", "operations": []}}),
+    );
+    assert_eq!(empty["ok"], false, "{empty}");
+    let paths: Vec<String> = (0..1025).map(|i| format!("/p{i}")).collect();
+    let over = call(
+        "workspace.recentProjects.reduce",
+        json!({"entries": [], "action": {"kind": "edit", "operations": [{"op": "remove", "paths": paths}]}}),
+    );
+    assert_eq!(over["ok"], false, "{over}");
+}
+
+#[test]
 fn recent_project_remote_key_can_include_the_full_remote_path() {
     use serde_json::json;
 

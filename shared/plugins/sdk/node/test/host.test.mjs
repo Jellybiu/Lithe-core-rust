@@ -163,6 +163,58 @@ test('host paths: root IDs Core refuses fail locally, and the answer holds HostP
   await host.close();
 });
 
+test('recent projects methods round-trip and keep their bounds', async () => {
+  const { backend, host } = await session();
+  const taken = new Set();
+
+  // list: a remote entry carries only its display name.
+  const askingList = backend.host.workspace.recentProjectsList();
+  const listRequest = await nextRequest(host, 'lithe/host/workspace/recentProjects.list', taken);
+  assert.deepEqual(listRequest.params, {});
+  host.send({ id: listRequest.id, result: {
+    capacity: 20, defaultCapacity: 20,
+    entries: [
+      { path: '/projects/atlas', lastOpenedAt: 3, pinned: true, tags: ['work'] },
+      { path: 'remote:ssh:1:abc', lastOpenedAt: 2, remote: { name: 'dev-box', connectionId: 'secret' } },
+    ],
+  } });
+  const list = await askingList;
+  assert.equal(list.capacity, 20);
+  assert.deepEqual(list.entries[1].remote, { name: 'dev-box' });
+
+  // edit: operations and dryRun reach the host.
+  const operations = [{ op: 'upsert', entries: [{ path: '/projects/atlas', lastOpenedAt: 3 }] }];
+  const askingEdit = backend.host.workspace.recentProjectsEdit(operations, true);
+  const editRequest = await nextRequest(host, 'lithe/host/workspace/recentProjects.edit', taken);
+  assert.deepEqual(editRequest.params, { operations, dryRun: true });
+  host.send({ id: editRequest.id, result: { added: ['/projects/atlas'], removed: [] } });
+  assert.deepEqual(await askingEdit, { added: ['/projects/atlas'], removed: [] });
+
+  // An empty batch and out-of-range capacity fail locally.
+  for (const bad of [
+    () => backend.host.workspace.recentProjectsEdit([], false),
+    () => backend.host.workspace.recentProjectsSetCapacity(0, false),
+    () => backend.host.workspace.recentProjectsSetCapacity(201, false),
+  ]) {
+    const before = host.messages.length;
+    await assert.rejects(bad(), (error) => error.code === 'sdk.host.invalidParams');
+    assert.equal(host.messages.length, before);
+  }
+
+  // setCapacity: capacity and removed round-trip.
+  const askingCap = backend.host.workspace.recentProjectsSetCapacity(5, true);
+  const capRequest = await nextRequest(host, 'lithe/host/workspace/recentProjects.setCapacity', taken);
+  assert.deepEqual(capRequest.params, { capacity: 5, dryRun: true });
+  host.send({ id: capRequest.id, result: { capacity: 5, removed: ['/projects/gone'] } });
+  assert.deepEqual(await askingCap, { capacity: 5, removed: ['/projects/gone'] });
+
+  // A malformed list answer is refused.
+  const askingBad = backend.host.workspace.recentProjectsList();
+  host.send({ id: (await nextRequest(host, 'lithe/host/workspace/recentProjects.list', taken)).id, result: {} });
+  await assert.rejects(askingBad, (error) => error.code === 'sdk.host.invalidResult');
+  await host.close();
+});
+
 test('processRoots reads a local context and asks the host only for a remote one', async () => {
   const { backend, host } = await session();
   const before = host.messages.length;

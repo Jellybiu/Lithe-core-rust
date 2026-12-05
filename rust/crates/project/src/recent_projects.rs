@@ -166,6 +166,13 @@ pub enum RecentProjectsAction {
         /// Imported local project paths and their open times.
         entries: Vec<ImportedRecentProject>,
     },
+    /// A batch of plugin edits applied atomically: every operation runs in
+    /// order on the same list, then ordering and capacity apply once, so an
+    /// early operation is never trimmed before a later `setPinned` names it.
+    Edit {
+        /// Operations applied in order; at least one.
+        operations: Vec<RecentProjectsEdit>,
+    },
     /// Project a text and tag filter over the supplied entries, without mutating them.
     Filter {
         /// Case-insensitive substring matched against path, connection name and labels.
@@ -185,6 +192,39 @@ pub struct ImportedRecentProject {
     pub path: String,
     /// Open time recorded by the earlier client.
     pub last_opened_at: i64,
+}
+
+/// One operation of a plugin [`RecentProjectsAction::Edit`] batch. Each maps to
+/// the same mutation the matching single action performs; unknown paths are
+/// ignored, and `upsert` only accepts local paths (a plugin cannot create a
+/// remote project).
+#[derive(Debug, Deserialize)]
+#[serde(tag = "op", rename_all = "camelCase", deny_unknown_fields)]
+pub enum RecentProjectsEdit {
+    /// Merge dated local entries, keeping the newer time and current metadata.
+    Upsert {
+        /// Local project paths and their open times.
+        entries: Vec<ImportedRecentProject>,
+    },
+    /// Drop local paths or remote identities.
+    Remove {
+        /// Identities to drop.
+        paths: Vec<String>,
+    },
+    /// Set the pin of an existing project.
+    SetPinned {
+        /// Entry identity.
+        path: String,
+        /// Desired pin state.
+        pinned: bool,
+    },
+    /// Replace the tags of an existing project.
+    SetTags {
+        /// Entry identity.
+        path: String,
+        /// New labels.
+        tags: Vec<String>,
+    },
 }
 
 /// `workspace.recentProjects.reduce` request.
@@ -259,10 +299,41 @@ pub fn reduce(request: RecentProjectsRequest) -> Result<RecentProjectsResponse, 
         return Ok(filter(request.entries, &query, &tag));
     }
 
-    let mut entries = deduplicate(request.entries);
+    let entries = deduplicate(request.entries);
     // Deduplicated paths in the caller's order, used to report removals.
     let original: Vec<String> = entries.iter().map(|entry| entry.path.clone()).collect();
-    match request.action {
+    let entries = apply_action(entries, request.action)?;
+    let retained = order_and_limit(entries, capacity);
+    let previous: HashSet<&str> = original.iter().map(String::as_str).collect();
+    let kept: HashSet<&str> = retained.iter().map(|entry| entry.path.as_str()).collect();
+    let added = retained
+        .iter()
+        .filter(|entry| !previous.contains(entry.path.as_str()))
+        .map(|entry| entry.path.clone())
+        .collect();
+    let removed = original
+        .iter()
+        .filter(|path| !kept.contains(path.as_str()))
+        .cloned()
+        .collect();
+    Ok(RecentProjectsResponse {
+        entries: retained,
+        added,
+        removed,
+        visible: None,
+        tags: None,
+        selected_tag: None,
+    })
+}
+
+/// Applies one action to the list and returns it. Ordering and capacity apply
+/// once in [`reduce`], after every operation of a batch, so an early operation
+/// is never trimmed before a later one names its entry.
+fn apply_action(
+    mut entries: Vec<RecentProjectEntry>,
+    action: RecentProjectsAction,
+) -> Result<Vec<RecentProjectEntry>, CoreError> {
+    match action {
         RecentProjectsAction::Record { path, opened_at } => {
             validate_path(&path)?;
             validate_time(opened_at)?;
@@ -354,29 +425,48 @@ pub fn reduce(request: RecentProjectsRequest) -> Result<RecentProjectsResponse, 
         }
         RecentProjectsAction::Normalize => {}
         RecentProjectsAction::Filter { .. } => unreachable!("filter returns before mutation"),
+        RecentProjectsAction::Edit { operations } => {
+            if operations.is_empty() {
+                return Err(invalid(
+                    "A recent projects edit needs at least one operation",
+                ));
+            }
+            let total: usize = operations
+                .iter()
+                .map(|op| match op {
+                    RecentProjectsEdit::Upsert { entries } => entries.len(),
+                    RecentProjectsEdit::Remove { paths } => paths.len(),
+                    RecentProjectsEdit::SetPinned { .. } | RecentProjectsEdit::SetTags { .. } => 1,
+                })
+                .sum();
+            if total > MAX_ACTION_PATHS {
+                return Err(invalid("Too many recent project paths"));
+            }
+            for op in operations {
+                let action = match op {
+                    RecentProjectsEdit::Upsert { entries: imported } => {
+                        for entry in &imported {
+                            if entry.path.starts_with("remote:") {
+                                return Err(invalid("A plugin cannot create a remote project"));
+                            }
+                        }
+                        RecentProjectsAction::ImportEntries { entries: imported }
+                    }
+                    RecentProjectsEdit::Remove { paths } => RecentProjectsAction::Remove { paths },
+                    RecentProjectsEdit::SetPinned { path, pinned } => {
+                        RecentProjectsAction::SetPinned { path, pinned }
+                    }
+                    RecentProjectsEdit::SetTags { path, tags } => RecentProjectsAction::SetTags {
+                        path,
+                        tags,
+                        expected_tags: None,
+                    },
+                };
+                entries = apply_action(entries, action)?;
+            }
+        }
     }
-
-    let retained = order_and_limit(entries, capacity);
-    let previous: HashSet<&str> = original.iter().map(String::as_str).collect();
-    let kept: HashSet<&str> = retained.iter().map(|entry| entry.path.as_str()).collect();
-    let added = retained
-        .iter()
-        .filter(|entry| !previous.contains(entry.path.as_str()))
-        .map(|entry| entry.path.clone())
-        .collect();
-    let removed = original
-        .iter()
-        .filter(|path| !kept.contains(path.as_str()))
-        .cloned()
-        .collect();
-    Ok(RecentProjectsResponse {
-        entries: retained,
-        added,
-        removed,
-        visible: None,
-        tags: None,
-        selected_tag: None,
-    })
+    Ok(entries)
 }
 
 fn set_pinned(entries: &mut Vec<RecentProjectEntry>, index: usize, pinned: bool) {
