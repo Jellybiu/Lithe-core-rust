@@ -109,6 +109,77 @@ fn remote_git_commit_files_keeps_the_host_bytes_until_it_resolves_identity() {
 }
 
 #[test]
+fn remote_git_commit_files_proves_repository_scope_on_the_host() {
+    use super::git_commit_files::{assert_legacy, scope_cases, scope_fixture};
+
+    let host = HostFixture::new();
+    let root = host.root.join("host");
+    let revision = scope_fixture(&root);
+    for case in scope_cases() {
+        let relative = case["request"]["root"].as_str().unwrap();
+        let data = host.request(
+            "git.commitFiles",
+            json!({"root": host.root.join("placeholder").join(relative), "commit": revision}),
+        );
+        assert_legacy(&data["files"], &root.join(relative), &revision);
+        assert_eq!(data, case["expected"], "{}", case["name"]);
+    }
+
+    let request = json!({
+        "id": test_support::unique_id(),
+        "command": "git.commitFiles",
+        "timeoutMilliseconds": 30_000,
+        "gitExecution": {"consoleQueries": ["log"]},
+        "remoteWorkspace": {
+            "sessionId": host.id,
+            "localRoot": host.root.join("placeholder"),
+            "remoteRoot": root,
+        },
+        "payload": {
+            "root": host.root.join("placeholder/repo"),
+            "commit": "missing-lithe-scope-fixture-revision",
+        },
+    });
+    let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let recorded = events.clone();
+    let response: Value = serde_json::from_str(&crate::execute_json_with_events(
+        &request.to_string(),
+        std::sync::Arc::new(move |event| {
+            recorded
+                .lock()
+                .unwrap()
+                .push(serde_json::from_str(event).unwrap())
+        }),
+    ))
+    .unwrap();
+    assert_eq!(response["error"]["code"], "process_failed", "{response}");
+    let details = response["error"]["details"].as_str().unwrap();
+    assert!(details.contains("fatal:"), "{details}");
+    assert!(!details.contains("setup: cwd:"), "{details}");
+    let events = events.lock().unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event["type"] == "started")
+            .count(),
+        1
+    );
+    let diagnostics: Vec<_> = events
+        .iter()
+        .filter(|event| event["type"] == "output" && event["stream"] == "stderr")
+        .map(|event| event["text"].as_str().unwrap())
+        .collect();
+    assert!(
+        diagnostics.iter().any(|text| text.contains("fatal:")),
+        "{diagnostics:?}"
+    );
+    assert!(
+        diagnostics.iter().all(|text| !text.contains("setup: cwd:")),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
 fn remote_build_detects_host_models_normalizes_diagnostics_and_invalidates_sync() {
     let host = HostFixture::new();
     let root = host.root.join("host");

@@ -225,7 +225,7 @@ pub fn commit_files(request: GitCommitFilesRequest) -> Result<GitFilesResponse, 
         "-z".to_string(),
         request.commit,
     ];
-    let output = capture_git_with_options(&root, &arguments, None, true)?;
+    let (output, scope) = capture_git_with_repository_setup(&root, &arguments)?;
     if output.exit_code != 0 {
         return Err(
             CoreError::new(ErrorCode::ProcessFailed, "Git commit files failed")
@@ -233,17 +233,8 @@ pub fn commit_files(request: GitCommitFilesRequest) -> Result<GitFilesResponse, 
         );
     }
 
-    let root = Path::new(&root);
-    // Git's diff.relative can strip the current directory prefix. Keep Git's
-    // output and scope, and only identify paths when the query is at a repo root.
-    let repository_relative = !output.stdout.is_empty()
-        && (fs::is_file(root.join(".git/HEAD")).unwrap_or(false)
-            || fs::is_file(root.join(".git")).unwrap_or(false)
-            || (fs::is_file(root.join("HEAD")).unwrap_or(false)
-                && fs::is_dir(root.join("objects")).unwrap_or(false)
-                && fs::is_dir(root.join("refs")).unwrap_or(false)));
     Ok(GitFilesResponse {
-        files: parse_commit_name_status(&output.stdout, repository_relative),
+        files: parse_commit_name_status(&output.stdout, scope),
     })
 }
 

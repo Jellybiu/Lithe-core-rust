@@ -100,7 +100,7 @@ fn split_commit_date_offset(value: &str) -> (&str, Option<i32>) {
 /// Reads NUL name-status fields without decoding path bytes before their boundaries are known.
 pub(crate) fn parse_commit_name_status(
     output: &[u8],
-    repository_relative: bool,
+    scope: GitRepositoryScope,
 ) -> Vec<GitCommitFileResponse> {
     let mut files = Vec::new();
     let mut fields = output.split_inclusive(|&byte| byte == 0);
@@ -129,7 +129,7 @@ pub(crate) fn parse_commit_name_status(
             let literal_path = std::str::from_utf8(path)
                 .ok()
                 .filter(|path| {
-                    repository_relative
+                    scope == GitRepositoryScope::RepositoryRoot
                         && !path
                             .split('/')
                             .any(|component| matches!(component, "" | "." | ".."))
@@ -265,7 +265,10 @@ mod commit_name_status_tests {
 
     #[test]
     fn copies_and_combined_statuses_take_the_destination_path() {
-        let files = parse_commit_name_status(b"C100\0source\0copy\\\0RM\0merge\0", true);
+        let files = parse_commit_name_status(
+            b"C100\0source\0copy\\\0RM\0merge\0",
+            GitRepositoryScope::RepositoryRoot,
+        );
         assert_eq!(files.len(), 2);
         assert_eq!(files[0].status, "C100");
         assert_eq!(files[0].path, "\"copy\\\\\"");

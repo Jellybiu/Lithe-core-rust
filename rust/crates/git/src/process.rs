@@ -13,6 +13,22 @@ pub(crate) struct GitProcessOutput {
     pub(crate) exit_code: i32,
 }
 
+/// Whether Git proved that this query's names are repository-relative.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum GitRepositoryScope {
+    #[default]
+    Unverified,
+    RepositoryRoot,
+}
+
+#[derive(Default)]
+pub(super) struct CaptureOptions<'a> {
+    pub(super) disable_optional_locks: bool,
+    pub(super) environment: &'a [(String, String)],
+    pub(super) visible: bool,
+    pub(super) repository_scope: Option<&'a mut GitRepositoryScope>,
+}
+
 fn into_utf8_lossy(bytes: Vec<u8>) -> String {
     match String::from_utf8(bytes) {
         Ok(text) => text,
@@ -287,6 +303,26 @@ pub(crate) fn capture_git_with_options(
     capture_git_with_environment(root, arguments, input, disable_optional_locks, &[])
 }
 
+/// Captures a read-only query and Git's setup for that same invocation.
+pub(crate) fn capture_git_with_repository_setup(
+    root: &str,
+    arguments: &[String],
+) -> Result<(GitProcessOutput, GitRepositoryScope), CoreError> {
+    let mut scope = GitRepositoryScope::Unverified;
+    let attempt = capture_git_attempt_at(
+        Path::new(root),
+        arguments,
+        None,
+        CaptureOptions {
+            disable_optional_locks: true,
+            environment: &[("GIT_TRACE_SETUP".into(), "1".into())],
+            repository_scope: Some(&mut scope),
+            ..CaptureOptions::default()
+        },
+    )?;
+    Ok((attempt.output, scope))
+}
+
 pub(crate) fn capture_git_with_environment(
     root: &str,
     arguments: &[String],
@@ -344,9 +380,12 @@ fn capture_git_attempt(
         Path::new(root),
         arguments,
         input,
-        disable_optional_locks,
-        environment,
-        visible,
+        CaptureOptions {
+            disable_optional_locks,
+            environment,
+            visible,
+            ..CaptureOptions::default()
+        },
     )
 }
 
@@ -354,9 +393,7 @@ fn capture_git_attempt_at(
     directory: &Path,
     arguments: &[String],
     input: Option<String>,
-    disable_optional_locks: bool,
-    environment: &[(String, String)],
-    visible: bool,
+    mut options: CaptureOptions<'_>,
 ) -> Result<GitAttempt, CoreError> {
     validate_windows_git_path(directory).map_err(git_path_error)?;
     lithe_protocol::cancellation::check()?;
@@ -364,14 +401,12 @@ fn capture_git_attempt_at(
     // The process builders refuse too, for paths that do not pass through here.
     execution_policy::require_project_code()?;
     let display_root = directory.to_string_lossy();
-    let mut trace = command_trace::Trace::begin(&display_root, arguments, visible);
+    let mut trace = command_trace::Trace::begin(&display_root, arguments, options.visible);
     let result = match remote_process::capture(
         &display_root,
         arguments,
         input.as_deref(),
-        disable_optional_locks,
-        environment,
-        visible,
+        &mut options,
         &mut trace,
     ) {
         // Remote Git never asks through this host's AskPass channel.
@@ -384,9 +419,7 @@ fn capture_git_attempt_at(
             &display_root,
             arguments,
             input,
-            disable_optional_locks,
-            environment,
-            visible,
+            &mut options,
             &mut trace,
         ),
     };
@@ -394,17 +427,16 @@ fn capture_git_attempt_at(
     result
 }
 
-#[allow(clippy::too_many_arguments)]
 fn capture_local_git_process(
     directory: &Path,
     root: &str,
     arguments: &[String],
     input: Option<String>,
-    disable_optional_locks: bool,
-    environment: &[(String, String)],
-    visible: bool,
+    options: &mut CaptureOptions<'_>,
     trace: &mut command_trace::Trace,
 ) -> Result<GitAttempt, CoreError> {
+    let visible = options.visible;
+    let environment = options.environment;
     let mut process = git_process()?;
     let version = lithe_git_host::configuration::version(process.get_program(), || {
         lithe_protocol::cancellation::check().is_err()
@@ -427,7 +459,7 @@ fn capture_local_git_process(
         .args(arguments)
         .current_dir(directory)
         .envs(environment.iter().map(|(key, value)| (key, value)));
-    if disable_optional_locks {
+    if options.disable_optional_locks {
         process.env("GIT_OPTIONAL_LOCKS", "0");
     }
     let temporary_config = if execution_policy::command_index(arguments)
@@ -525,8 +557,12 @@ fn capture_local_git_process(
             }
         },
         |stream, bytes| {
-            if let Some(invocation) = invocation.borrow_mut().as_mut() {
-                invocation.output(stream, bytes);
+            if options.repository_scope.is_none()
+                || matches!(stream, lithe_git_host::Stream::Stdout)
+            {
+                if let Some(invocation) = invocation.borrow_mut().as_mut() {
+                    invocation.output(stream, bytes);
+                }
             }
         },
     );
@@ -554,8 +590,14 @@ fn capture_local_git_process(
         .status
         .as_ref()
         .and_then(std::process::ExitStatus::code);
-    trace.observe(exit_code, &output.stderr);
-    if let Some(invocation) = invocation.into_inner() {
+    let mut invocation = invocation.into_inner();
+    let stderr = finish_repository_setup(
+        output.stderr,
+        options.repository_scope.as_deref_mut(),
+        invocation.as_mut(),
+    );
+    trace.observe(exit_code, &stderr);
+    if let Some(invocation) = invocation {
         // A query that answers with a nonzero exit, such as a missing config key, keeps
         // its actual code without presenting a normal result as failure.
         let expected_exit = error.is_none()
@@ -568,13 +610,132 @@ fn capture_local_git_process(
     Ok(GitAttempt {
         output: GitProcessOutput {
             stdout: output.stdout,
-            stderr: output.stderr,
+            stderr,
             exit_code: exit_code.unwrap_or(1),
         },
         prompt_unanswered: authentication
             .as_ref()
             .is_some_and(lithe_git_host::authentication::Session::unanswered),
     })
+}
+
+/// Only a scope-aware query buffers stderr until Git's private setup trace can
+/// be removed. Keep the remaining bytes for the console, trace and error details.
+pub(super) fn finish_repository_setup(
+    stderr: Vec<u8>,
+    scope: Option<&mut GitRepositoryScope>,
+    invocation: Option<&mut execution_events::Invocation>,
+) -> Vec<u8> {
+    let Some(scope) = scope else {
+        return stderr;
+    };
+    let (observed_scope, diagnostics) = separate_repository_setup(&stderr);
+    *scope = observed_scope;
+    if let Some(invocation) = invocation {
+        for line in diagnostics.split_inclusive(|&byte| byte == b'\n') {
+            invocation.output(lithe_git_host::Stream::Stderr, line);
+        }
+    }
+    diagnostics
+}
+
+fn separate_repository_setup(stderr: &[u8]) -> (GitRepositoryScope, Vec<u8>) {
+    // Git 2.31 and later write these fields in order. A second setup (for
+    // example from a child Git) makes the origin of the paths ambiguous.
+    const FIELDS: &[&[u8]] = &[
+        b"git_dir: ",
+        b"git_common_dir: ",
+        b"worktree: ",
+        b"cwd: ",
+        b"prefix: ",
+    ];
+    let mut fields_seen = 0;
+    let mut complete = true;
+    let mut diagnostics = Vec::new();
+    for record in stderr.split_inclusive(|&byte| byte == b'\n') {
+        let line = record.strip_suffix(b"\n");
+        let body = line.unwrap_or(record);
+        let body = body.strip_suffix(b"\r").unwrap_or(body);
+        let Some(setup) = git_setup_message(body) else {
+            diagnostics.extend_from_slice(record);
+            continue;
+        };
+        complete &= line.is_some()
+            && FIELDS
+                .get(fields_seen)
+                .is_some_and(|field| valid_setup_field(setup, field));
+        fields_seen += 1;
+    }
+    let scope = if complete && fields_seen == FIELDS.len() {
+        GitRepositoryScope::RepositoryRoot
+    } else {
+        GitRepositoryScope::Unverified
+    };
+    (scope, diagnostics)
+}
+
+fn valid_setup_field(message: &[u8], field: &[u8]) -> bool {
+    let Some(value) = message.strip_prefix(field) else {
+        return false;
+    };
+    if value.is_empty() || value.iter().any(|&byte| matches!(byte, 0 | b'\r')) {
+        return false;
+    }
+    match field {
+        b"cwd: " => absolute_setup_path(value),
+        b"worktree: " => value == b"(null)" || absolute_setup_path(value),
+        b"prefix: " => value == b"(null)",
+        _ => true,
+    }
+}
+
+fn absolute_setup_path(value: &[u8]) -> bool {
+    value.starts_with(b"/")
+        || value.starts_with(br"\\\\")
+        || matches!(value, [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
+}
+
+fn git_setup_message(line: &[u8]) -> Option<&[u8]> {
+    // GIT_TRACE_BARE omits the header. Normal trace includes time and, on
+    // builds with variadic macros, the source location of trace_repo_setup.
+    const MARKER: &[u8] = b"setup: ";
+    if let Some(message) = line.strip_prefix(MARKER) {
+        return Some(message);
+    }
+    let (timestamp, rest) = line.split_at_checked(16)?;
+    if !timestamp
+        .iter()
+        .zip(b"00:00:00.000000 ")
+        .all(|(byte, marker)| {
+            if *marker == b'0' {
+                byte.is_ascii_digit()
+            } else {
+                byte == marker
+            }
+        })
+    {
+        return None;
+    }
+    if let Some(message) = rest.strip_prefix(MARKER) {
+        return Some(message);
+    }
+    let marker = rest
+        .windows(MARKER.len())
+        .position(|field| field == MARKER)?;
+    let (location, message) = rest.split_at(marker);
+    let mut parts = location
+        .strip_suffix(b" ")?
+        .trim_ascii_end()
+        .rsplitn(2, |&byte| byte == b':');
+    let number = parts.next()?;
+    let file = parts
+        .next()?
+        .rsplit(|&byte| matches!(byte, b'/' | b'\\'))
+        .next()?;
+    if file != b"trace.c" || number.is_empty() || !number.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    message.strip_prefix(MARKER)
 }
 
 /// The local Git process of the running request. It is the only builder of one, so it
@@ -677,6 +838,91 @@ pub(crate) fn run_git(directory: &Path, arguments: &[&str]) -> Result<GitProcess
     // another status refresh. Routing through `capture_git_attempt_at` keeps
     // raw OS path bytes intact for local symlinks while sharing the host
     // cancellation, output cap, environment, and process-group guarantees.
-    capture_git_attempt_at(directory, &arguments, None, true, &[], false)
-        .map(|attempt| attempt.output)
+    capture_git_attempt_at(
+        directory,
+        &arguments,
+        None,
+        CaptureOptions {
+            disable_optional_locks: true,
+            ..CaptureOptions::default()
+        },
+    )
+    .map(|attempt| attempt.output)
+}
+
+#[cfg(test)]
+mod repository_setup_tests {
+    use super::*;
+
+    const SETUP: &str = concat!(
+        "setup: git_dir: .git\n",
+        "setup: git_common_dir: .git\n",
+        "setup: worktree: /repo\n",
+        "setup: cwd: /repo\n",
+        "setup: prefix: (null)\n",
+    );
+
+    #[test]
+    fn complete_git_setup_proves_the_repository_root() {
+        assert_eq!(
+            separate_repository_setup(SETUP.as_bytes()),
+            (GitRepositoryScope::RepositoryRoot, Vec::new())
+        );
+        let windows = SETUP.replace("/repo", "C:/code/repo");
+        let formatted = windows
+            .lines()
+            .map(|line| format!("09:08:07.000001 C:\\build path\\trace.c:365 {line}\r\n"))
+            .collect::<String>();
+        assert_eq!(
+            separate_repository_setup(formatted.as_bytes()),
+            (GitRepositoryScope::RepositoryRoot, Vec::new())
+        );
+        let bare = SETUP.replace("worktree: /repo", "worktree: (null)");
+        assert_eq!(
+            separate_repository_setup(bare.as_bytes()).0,
+            GitRepositoryScope::RepositoryRoot
+        );
+    }
+
+    #[test]
+    fn nonroot_missing_ambiguous_and_incomplete_setup_never_prove_identity() {
+        for trace in [
+            String::new(),
+            SETUP.replace("(null)", "sub/"),
+            SETUP.replace("setup: cwd: /repo\n", ""),
+            SETUP.replace("setup: prefix: (null)\n", ""),
+            SETUP.replace("cwd: /repo", "cwd: "),
+            SETUP.replace("cwd: /repo", "cwd: relative"),
+            SETUP.replace("prefix: (null)", "prefix: "),
+            SETUP.replace("prefix: (null)", "prefix: (nu"),
+            SETUP.trim_end().to_owned(),
+            format!("{SETUP}setup: prefix: sub/\n"),
+            format!("{SETUP}{SETUP}"),
+        ] {
+            assert_eq!(
+                separate_repository_setup(trace.as_bytes()),
+                (GitRepositoryScope::Unverified, Vec::new()),
+                "{trace:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn setup_filter_keeps_other_diagnostics_byte_for_byte() {
+        let first = b"warning: setup: prefix: this is a genuine diagnostic\r\n";
+        let last = b"09:08:07.000001 diff.c:50 setup: still a diagnostic\nfatal: invalid \xff";
+        let trace = [first.as_slice(), SETUP.as_bytes(), last.as_slice()].concat();
+        assert_eq!(
+            separate_repository_setup(&trace),
+            (
+                GitRepositoryScope::RepositoryRoot,
+                [first.as_slice(), last.as_slice()].concat(),
+            )
+        );
+        let trace = [SETUP.trim_end().as_bytes(), b"\r".as_slice()].concat();
+        assert_eq!(
+            separate_repository_setup(&trace),
+            (GitRepositoryScope::Unverified, Vec::new())
+        );
+    }
 }

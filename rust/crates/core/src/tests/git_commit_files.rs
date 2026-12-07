@@ -58,11 +58,8 @@ fn blob(root: &Path, contents: &[u8]) -> String {
 
 // Build entries directly with Git so the same test can name files that the
 // host filesystem cannot create, such as a path containing invalid UTF-8.
-fn tree(root: &Path, entries: &[(&[u8], &str)], subtree: Option<&str>) -> String {
+fn tree(root: &Path, entries: &[(&[u8], &str)]) -> String {
     let mut input = Vec::new();
-    if let Some(tree) = subtree {
-        input.extend_from_slice(format!("040000 tree {tree}\tsub\0").as_bytes());
-    }
     for (path, blob) in entries {
         input.extend_from_slice(format!("100644 blob {blob}\t").as_bytes());
         input.extend_from_slice(path);
@@ -92,7 +89,67 @@ pub(super) fn path_fixture(root: &Path) -> String {
         b"ctrl-\x01\x07\x08\t\n\x0b\x0c\r\x1f\x7f.txt",
     ];
     let entries: Vec<_> = paths.iter().map(|&name| (name, blob.as_str())).collect();
-    commit(root, &tree(root, &entries, None), &[])
+    commit(root, &tree(root, &entries), &[])
+}
+
+pub(super) fn scope_fixture(root: &Path) -> String {
+    let repository_root = root.join("repo");
+    repository(&repository_root);
+    fs::write(repository_root.join("x"), "root content\n").unwrap();
+    git(&repository_root, &["add", "--", "x"], None);
+    git(&repository_root, &["commit", "-qm", "root path"], None);
+
+    let subdirectory = repository_root.join("sub");
+    fs::create_dir_all(subdirectory.join("objects")).unwrap();
+    fs::create_dir(subdirectory.join("refs")).unwrap();
+    fs::write(subdirectory.join("HEAD"), "ordinary text\n").unwrap();
+    fs::write(subdirectory.join("x"), "subdirectory content\n").unwrap();
+    git(&repository_root, &["add", "--", "sub/x"], None);
+    git(
+        &repository_root,
+        &["commit", "-qm", "same name in subdirectory"],
+        None,
+    );
+    git(&repository_root, &["config", "diff.relative", "true"], None);
+    git(
+        &repository_root,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            root.join("linked").to_str().unwrap(),
+            "HEAD",
+        ],
+        None,
+    );
+    git(root, &["clone", "--bare", "repo", "bare.git"], None);
+    assert_eq!(
+        git_text(&subdirectory, &["rev-parse", "--show-prefix"], None),
+        "sub/"
+    );
+    git_text(&repository_root, &["rev-parse", "HEAD"], None)
+}
+
+pub(super) fn scope_cases() -> Vec<Value> {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../../fixtures/git/commit-files-literal-path-v1.json"
+    ))
+    .unwrap();
+    fixture["cases"].as_array().unwrap().clone()
+}
+
+fn expected_response(name: &str) -> Value {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../../fixtures/git/commit-files-response-v1.json"
+    ))
+    .unwrap();
+    fixture["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|case| case["name"] == name)
+        .unwrap()["expected"]["files"]
+        .clone()
 }
 
 pub(super) fn legacy_rows(root: &Path, revision: &str) -> Vec<Value> {
@@ -177,34 +234,11 @@ fn git_commit_files_returns_literal_paths_without_changing_legacy_display() {
     let (collision, silent_events) = query(&root, &second, false);
     assert!(silent_events.iter().all(|event| event["type"] != "started"));
 
-    assert_eq!(files[0]["literalPath"], "\"lead.txt");
+    assert_eq!(files, expected_response("paths and encoding"));
+    assert_eq!(collision, expected_response("display collision"));
     assert_eq!(collision[0]["literalPath"], display);
     assert_ne!(files[0]["literalPath"], collision[0]["literalPath"]);
     assert_eq!(files[0]["path"], collision[0]["literalPath"]);
-    for path in [
-        "tail\\",
-        "plain.txt",
-        "日本語.txt",
-        "ctrl-\x01\x07\x08\t\n\x0b\x0c\r\x1f\x7f.txt",
-    ] {
-        assert!(
-            files
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|file| file["literalPath"] == path),
-            "{files}"
-        );
-    }
-    let indistinguishable: Vec<_> = files
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|file| file["path"] == "replacement-�.txt")
-        .collect();
-    assert_eq!(indistinguishable.len(), 2);
-    assert_eq!(indistinguishable[0]["literalPath"], "replacement-�.txt");
-    assert!(indistinguishable[1].get("literalPath").is_none());
 }
 
 #[test]
@@ -219,70 +253,32 @@ fn git_commit_files_preserves_deleted_and_renamed_paths_and_combined_merge() {
     let base_tree = tree(
         &root,
         &[(b"deleted\\", &deleted), (b"source.txt", &original)],
-        None,
     );
     let base = commit(&root, &base_tree, &[]);
-    let renamed = commit(
-        &root,
-        &tree(&root, &[(LEADING_QUOTE, &original)], None),
-        &[&base],
-    );
-    let other = commit(
-        &root,
-        &tree(&root, &[(LEADING_QUOTE, &changed)], None),
-        &[&base],
-    );
+    let renamed = commit(&root, &tree(&root, &[(LEADING_QUOTE, &original)]), &[&base]);
+    let other = commit(&root, &tree(&root, &[(LEADING_QUOTE, &changed)]), &[&base]);
     let (files, _) = query(&root, &renamed, false);
-    assert_eq!(files.as_array().unwrap().len(), 2, "{files}");
-    let file = |status| {
-        files
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|file| file["status"] == status)
-            .unwrap()
-    };
-    assert_eq!(file("D")["literalPath"], "deleted\\");
-    assert_eq!(file("R100")["literalPath"], "\"lead.txt");
+    assert_eq!(files, expected_response("rename and deletion"));
 
     let merge = commit(
         &root,
-        &tree(&root, &[(LEADING_QUOTE, &resolved)], None),
+        &tree(&root, &[(LEADING_QUOTE, &resolved)]),
         &[&renamed, &other],
     );
     let (files, _) = query(&root, &merge, false);
-    assert_eq!(files.as_array().unwrap().len(), 1, "{files}");
-    assert_eq!(files[0]["status"], "MM");
-    assert_eq!(files[0]["literalPath"], "\"lead.txt");
+    assert_eq!(files, expected_response("combined merge"));
 }
 
 #[test]
-fn git_commit_files_keeps_the_scope_of_a_relative_diff() {
+fn git_commit_files_proves_repository_scope_with_real_git() {
     let root = temporary_root("git-commit-file-scope");
     let _cleanup = Cleanup(root.clone());
-    repository(&root);
-    let sub = root.join("sub");
-    fs::create_dir(&sub).unwrap();
-    git(&root, &["config", "diff.relative", "true"], None);
-    let blob = blob(&root, b"content\n");
-    let subtree = tree(&root, &[(LEADING_QUOTE, &blob)], None);
-    let rev = commit(
-        &root,
-        &tree(&root, &[(b"outside.txt", &blob)], Some(&subtree)),
-        &[],
-    );
-    let (files, _) = query(&root, &rev, false);
-    assert_eq!(files.as_array().unwrap().len(), 2, "{files}");
-    assert!(
-        files
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|file| file["literalPath"] == "sub/\"lead.txt"),
-        "{files}"
-    );
-
-    let (files, _) = query(&sub, &rev, false);
-    assert_eq!(files.as_array().unwrap().len(), 1, "{files}");
-    assert!(files[0].get("literalPath").is_none(), "{files}");
+    let revision = scope_fixture(&root);
+    for case in scope_cases() {
+        let directory = root.join(case["request"]["root"].as_str().unwrap());
+        let (files, events) = query(&directory, &revision, true);
+        let starts = events.iter().filter(|event| event["type"] == "started");
+        assert_eq!(starts.count(), 1, "{events:?}");
+        assert_eq!(files, case["expected"]["files"], "{}", case["name"]);
+    }
 }

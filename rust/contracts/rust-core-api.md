@@ -1366,14 +1366,20 @@ Windows `remote://` and `wsl://` URI adapters retain their existing host routing
 display spelling from `git -c core.quotepath=false show --pretty=format: --name-status --find-renames`,
 including C-style quotes and escapes. For renames and copies both path fields
 refer to the destination; for deletions they refer to the deleted entry.
-The query retains Git's usual merge and diff scope behavior.
+The query runs in the supplied directory and preserves Git's merge and diff
+scope, including `diff.relative`. It reads Git's setup and NUL name-status
+output from that same invocation. `literalPath` is present when Git proves
+the invocation has no repository subdirectory prefix and the target path can
+be decoded losslessly as UTF-8. Pass a repository root, linked worktree root,
+or bare repository to obtain the Git tree path without quoting or normalization.
+A subdirectory, missing or inconclusive setup, or non-UTF-8 path bytes leaves
+only the compatible display `path`. Use `literalPath` for exact comparisons with
+`git.resolveFileContext.path`. A display value can coincide with a different
+tree path.
 
-Pass the repository root as `root` to obtain `literalPath`, the Git tree
-path without quoting or normalization. The field is omitted for byte sequences
-that are not valid UTF-8 and when the query cannot establish a repository-relative
-identity, such as a subdirectory query affected by `diff.relative`.
-Use `literalPath` for exact comparisons with `git.resolveFileContext.path`.
-`path` is a display value that can coincide with a different tree path.
+The [repository scope](../fixtures/git/commit-files-literal-path-v1.json) and
+[response](../fixtures/git/commit-files-response-v1.json) fixtures record the
+shape and the presence or omission of the optional field.
 
 `git.command` and typed Git writers share the repository's write lease, including
 linked worktrees. A competing request fails with `invalid_request` while a writer
