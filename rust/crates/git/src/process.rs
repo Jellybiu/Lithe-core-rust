@@ -640,8 +640,18 @@ pub(super) fn finish_repository_setup(
 }
 
 fn separate_repository_setup(stderr: &[u8]) -> (GitRepositoryScope, Vec<u8>) {
-    // Git 2.31 and later write these fields in order. A second setup (for
-    // example from a child Git) makes the origin of the paths ambiguous.
+    match repository_setup_block(stderr) {
+        Some((scope, diagnostics)) if repository_setup_block(diagnostics).is_none() => {
+            (scope, diagnostics.to_vec())
+        }
+        // Missing or repeated startup records do not establish which setup owns the output.
+        _ => (GitRepositoryScope::Unverified, stderr.to_vec()),
+    }
+}
+
+fn repository_setup_block(stderr: &[u8]) -> Option<(GitRepositoryScope, &[u8])> {
+    // Git writes these five records at startup from consecutive lines of trace.c.
+    // Once they end, Git diagnostics may contain arbitrary text, including trace-like lines.
     const FIELDS: &[&[u8]] = &[
         b"git_dir: ",
         b"git_common_dir: ",
@@ -649,42 +659,41 @@ fn separate_repository_setup(stderr: &[u8]) -> (GitRepositoryScope, Vec<u8>) {
         b"cwd: ",
         b"prefix: ",
     ];
-    let mut fields_seen = 0;
-    let mut complete = true;
-    let mut diagnostics = Vec::new();
-    for record in stderr.split_inclusive(|&byte| byte == b'\n') {
-        let line = record.strip_suffix(b"\n");
-        let body = line.unwrap_or(record);
-        let body = body.strip_suffix(b"\r").unwrap_or(body);
-        let Some(setup) = git_setup_message(body) else {
-            diagnostics.extend_from_slice(record);
-            continue;
-        };
-        complete &= line.is_some()
-            && FIELDS
-                .get(fields_seen)
-                .is_some_and(|field| valid_setup_field(setup, field));
-        fields_seen += 1;
+    let mut records = stderr.split_inclusive(|&byte| byte == b'\n');
+    let mut previous: Option<(&[u8], u32)> = None;
+    let mut consumed = 0;
+    let mut scope = GitRepositoryScope::Unverified;
+    for &field in FIELDS {
+        let record = records.next()?;
+        let (source, number, value) = setup_trace_field(record, field)?;
+        if previous
+            .is_some_and(|(file, line)| file != source || line.checked_add(1) != Some(number))
+        {
+            return None;
+        }
+        if field == b"prefix: " && value == b"(null)" {
+            scope = GitRepositoryScope::RepositoryRoot;
+        }
+        previous = Some((source, number));
+        consumed += record.len();
     }
-    let scope = if complete && fields_seen == FIELDS.len() {
-        GitRepositoryScope::RepositoryRoot
-    } else {
-        GitRepositoryScope::Unverified
-    };
-    (scope, diagnostics)
+    Some((scope, &stderr[consumed..]))
 }
 
-fn valid_setup_field(message: &[u8], field: &[u8]) -> bool {
-    let Some(value) = message.strip_prefix(field) else {
-        return false;
-    };
+fn valid_setup_value(field: &[u8], value: &[u8]) -> bool {
     if value.is_empty() || value.iter().any(|&byte| matches!(byte, 0 | b'\r')) {
         return false;
     }
     match field {
         b"cwd: " => absolute_setup_path(value),
         b"worktree: " => value == b"(null)" || absolute_setup_path(value),
-        b"prefix: " => value == b"(null)",
+        b"prefix: " => {
+            value == b"(null)"
+                || value.strip_suffix(b"/").is_some_and(|path| {
+                    path.split(|&byte| byte == b'/')
+                        .all(|part| !matches!(part, b"" | b"." | b".."))
+                })
+        }
         _ => true,
     }
 }
@@ -695,13 +704,10 @@ fn absolute_setup_path(value: &[u8]) -> bool {
         || matches!(value, [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
 }
 
-fn git_setup_message(line: &[u8]) -> Option<&[u8]> {
-    // GIT_TRACE_BARE omits the header. Normal trace includes time and, on
-    // builds with variadic macros, the source location of trace_repo_setup.
+fn setup_trace_field<'a>(record: &'a [u8], field: &[u8]) -> Option<(&'a [u8], u32, &'a [u8])> {
     const MARKER: &[u8] = b"setup: ";
-    if let Some(message) = line.strip_prefix(MARKER) {
-        return Some(message);
-    }
+    let line = record.strip_suffix(b"\n")?;
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
     let (timestamp, rest) = line.split_at_checked(16)?;
     if !timestamp
         .iter()
@@ -713,29 +719,30 @@ fn git_setup_message(line: &[u8]) -> Option<&[u8]> {
                 byte == marker
             }
         })
+        || timestamp[..2] > b"23"[..]
+        || timestamp[3..5] > b"59"[..]
+        || timestamp[6..8] > b"60"[..]
     {
         return None;
     }
-    if let Some(message) = rest.strip_prefix(MARKER) {
-        return Some(message);
-    }
-    let marker = rest
-        .windows(MARKER.len())
-        .position(|field| field == MARKER)?;
-    let (location, message) = rest.split_at(marker);
-    let mut parts = location
+    let marker = rest.windows(MARKER.len()).position(|part| part == MARKER)?;
+    let (position, message) = rest.split_at(marker);
+    let mut parts = position
         .strip_suffix(b" ")?
         .trim_ascii_end()
         .rsplitn(2, |&byte| byte == b':');
     let number = parts.next()?;
-    let file = parts
-        .next()?
-        .rsplit(|&byte| matches!(byte, b'/' | b'\\'))
-        .next()?;
-    if file != b"trace.c" || number.is_empty() || !number.iter().all(u8::is_ascii_digit) {
+    let source = parts.next()?;
+    if source.rsplit(|&byte| matches!(byte, b'/' | b'\\')).next()? != b"trace.c"
+        || source.iter().any(u8::is_ascii_control)
+        || number.is_empty()
+        || !number.iter().all(u8::is_ascii_digit)
+    {
         return None;
     }
-    message.strip_prefix(MARKER)
+    let number: u32 = std::str::from_utf8(number).ok()?.parse().ok()?;
+    let value = message.strip_prefix(MARKER)?.strip_prefix(field)?;
+    (number != 0 && valid_setup_value(field, value)).then_some((source, number, value))
 }
 
 /// The local Git process of the running request. It is the only builder of one, so it
@@ -854,75 +861,95 @@ pub(crate) fn run_git(directory: &Path, arguments: &[&str]) -> Result<GitProcess
 mod repository_setup_tests {
     use super::*;
 
-    const SETUP: &str = concat!(
-        "setup: git_dir: .git\n",
-        "setup: git_common_dir: .git\n",
-        "setup: worktree: /repo\n",
-        "setup: cwd: /repo\n",
-        "setup: prefix: (null)\n",
+    const APPLE_SETUP: &str = concat!(
+        "21:52:46.719588 trace.c:316             setup: git_dir: .git\n",
+        "21:52:46.719589 trace.c:317             setup: git_common_dir: .git\n",
+        "21:52:46.719590 trace.c:318             setup: worktree: /repo\n",
+        "21:52:46.719591 trace.c:319             setup: cwd: /repo\n",
+        "21:52:46.719592 trace.c:320             setup: prefix: (null)\n",
+    );
+    const MINIMUM_BARE_SETUP: &str = concat!(
+        "21:57:39.977178 trace.c:387             setup: git_dir: .\n",
+        "21:57:39.977512 trace.c:388             setup: git_common_dir: .\n",
+        "21:57:39.977515 trace.c:389             setup: worktree: (null)\n",
+        "21:57:39.977517 trace.c:390             setup: cwd: /bare.git\n",
+        "21:57:39.977520 trace.c:391             setup: prefix: (null)\n",
     );
 
     #[test]
     fn complete_git_setup_proves_the_repository_root() {
-        assert_eq!(
-            separate_repository_setup(SETUP.as_bytes()),
-            (GitRepositoryScope::RepositoryRoot, Vec::new())
-        );
-        let windows = SETUP.replace("/repo", "C:/code/repo");
-        let formatted = windows
-            .lines()
-            .map(|line| format!("09:08:07.000001 C:\\build path\\trace.c:365 {line}\r\n"))
-            .collect::<String>();
-        assert_eq!(
-            separate_repository_setup(formatted.as_bytes()),
-            (GitRepositoryScope::RepositoryRoot, Vec::new())
-        );
-        let bare = SETUP.replace("worktree: /repo", "worktree: (null)");
-        assert_eq!(
-            separate_repository_setup(bare.as_bytes()).0,
-            GitRepositoryScope::RepositoryRoot
-        );
-    }
-
-    #[test]
-    fn nonroot_missing_ambiguous_and_incomplete_setup_never_prove_identity() {
-        for trace in [
-            String::new(),
-            SETUP.replace("(null)", "sub/"),
-            SETUP.replace("setup: cwd: /repo\n", ""),
-            SETUP.replace("setup: prefix: (null)\n", ""),
-            SETUP.replace("cwd: /repo", "cwd: "),
-            SETUP.replace("cwd: /repo", "cwd: relative"),
-            SETUP.replace("prefix: (null)", "prefix: "),
-            SETUP.replace("prefix: (null)", "prefix: (nu"),
-            SETUP.trim_end().to_owned(),
-            format!("{SETUP}setup: prefix: sub/\n"),
-            format!("{SETUP}{SETUP}"),
-        ] {
+        let windows = APPLE_SETUP
+            .replace("trace.c", "C:\\build path\\trace.c")
+            .replace("/repo", "C:/code/repo")
+            .replace('\n', "\r\n");
+        for trace in [APPLE_SETUP, MINIMUM_BARE_SETUP, windows.as_str()] {
             assert_eq!(
                 separate_repository_setup(trace.as_bytes()),
-                (GitRepositoryScope::Unverified, Vec::new()),
+                (GitRepositoryScope::RepositoryRoot, Vec::new()),
                 "{trace:?}"
             );
         }
     }
 
     #[test]
-    fn setup_filter_keeps_other_diagnostics_byte_for_byte() {
-        let first = b"warning: setup: prefix: this is a genuine diagnostic\r\n";
-        let last = b"09:08:07.000001 diff.c:50 setup: still a diagnostic\nfatal: invalid \xff";
-        let trace = [first.as_slice(), SETUP.as_bytes(), last.as_slice()].concat();
+    fn complete_setup_with_a_relative_prefix_is_removed_without_proving_identity() {
+        let trace = APPLE_SETUP.replace("(null)", "sub/nested/");
+        let warning = "warning: actual diagnostic\n";
+        let stderr = format!("{trace}{warning}");
         assert_eq!(
-            separate_repository_setup(&trace),
-            (
-                GitRepositoryScope::RepositoryRoot,
-                [first.as_slice(), last.as_slice()].concat(),
-            )
+            separate_repository_setup(stderr.as_bytes()),
+            (GitRepositoryScope::Unverified, warning.as_bytes().to_vec())
         );
-        let trace = [SETUP.trim_end().as_bytes(), b"\r".as_slice()].concat();
+    }
+
+    #[test]
+    fn unverified_setup_leaves_stderr_unchanged() {
+        let bare = APPLE_SETUP
+            .split_inclusive('\n')
+            .map(|line| line.split_once("setup: ").unwrap().1)
+            .map(|field| format!("setup: {field}"))
+            .collect::<String>();
+        for stderr in [
+            String::new(),
+            "fatal: no setup\n".to_string(),
+            bare,
+            APPLE_SETUP.replace("trace.c:316", "other.c:316"),
+            APPLE_SETUP.replace("trace.c:317", "different/trace.c:317"),
+            APPLE_SETUP.replace("trace.c:317", "trace.c:318"),
+            APPLE_SETUP.replace("trace.c:317", "trace.c:"),
+            APPLE_SETUP.replace("21:52:46.719589", "21:99:46.719589"),
+            APPLE_SETUP.replace("git_common_dir: .git", "git_dir: .git"),
+            APPLE_SETUP.replace("cwd: /repo", "cwd: relative"),
+            APPLE_SETUP.replace("prefix: (null)", "cwd: /repo"),
+            APPLE_SETUP.replace("prefix: (null)", "prefix: "),
+            APPLE_SETUP.replace("prefix: (null)", "prefix: /sub/"),
+            APPLE_SETUP.replace("prefix: (null)", "prefix: sub/../"),
+            APPLE_SETUP.replace("prefix: (null)", "prefix: (nu"),
+            APPLE_SETUP.trim_end().to_owned(),
+            format!("{APPLE_SETUP}{APPLE_SETUP}"),
+            format!("warning: startup evidence is not at the beginning\n{APPLE_SETUP}"),
+        ] {
+            assert_eq!(
+                separate_repository_setup(stderr.as_bytes()),
+                (GitRepositoryScope::Unverified, stderr.as_bytes().to_vec()),
+                "{stderr:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn setup_filter_keeps_every_diagnostic_byte_after_the_startup_block() {
+        let diagnostics = [
+            b"fatal: path 'missing\r\nsetup: prefix: (null)\n".as_slice(),
+            APPLE_SETUP.as_bytes(),
+            b"09:08:07.000001 trace.c:50 setup: cwd: /diagnostic\r\n",
+            b"invalid \xff' is missing\nwarning: unterminated \xf5",
+        ]
+        .concat();
+        let stderr = [APPLE_SETUP.as_bytes(), &diagnostics].concat();
         assert_eq!(
-            separate_repository_setup(&trace),
-            (GitRepositoryScope::Unverified, Vec::new())
+            separate_repository_setup(&stderr),
+            (GitRepositoryScope::RepositoryRoot, diagnostics)
         );
     }
 }

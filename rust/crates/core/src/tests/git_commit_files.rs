@@ -282,3 +282,113 @@ fn git_commit_files_proves_repository_scope_with_real_git() {
         assert_eq!(files, case["expected"]["files"], "{}", case["name"]);
     }
 }
+
+pub(super) fn assert_multiline_git_diagnostics(
+    git_root: &Path,
+    revision: &str,
+    mut request: Value,
+) {
+    const SETUP_BODY: &str = concat!(
+        "09:08:07.000001 trace.c:316             setup: git_dir: .git\n",
+        "09:08:07.000002 trace.c:317             setup: git_common_dir: .git\n",
+        "09:08:07.000003 trace.c:318             setup: worktree: /fixture\n",
+        "09:08:07.000004 trace.c:319             setup: cwd: /fixture\n",
+        "09:08:07.000005 trace.c:320             setup: prefix: (null)",
+    );
+    for body in [
+        "setup: cwd: ordinary diagnostic content",
+        SETUP_BODY.lines().last().unwrap(),
+        SETUP_BODY,
+    ] {
+        let commit = format!("{revision}:missing-lithe-path\n{body}\nlast path line");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let direct = lithe_git_host::run(
+            Command::new("git")
+                .current_dir(git_root)
+                .env("LC_ALL", "C")
+                .env("GIT_TRACE_SETUP", "0")
+                .args(LEGACY_SHOW)
+                .args(["-z", &commit]),
+            None,
+            || Instant::now() >= deadline,
+            || {},
+            |_, _| {},
+        );
+        assert!(direct.failure.is_none() && direct.status.is_some_and(|status| !status.success()));
+        assert!(direct.stdout.is_empty());
+        let stderr = String::from_utf8(direct.stderr).unwrap();
+        assert!(
+            stderr.ends_with('\n') && stderr.contains(body),
+            "{stderr:?}"
+        );
+
+        request["id"] = json!(lithe_workspace::test_support::unique_id());
+        request["payload"]["commit"] = json!(commit);
+        let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let recorded = events.clone();
+        let response: Value = serde_json::from_str(&crate::execute_json_with_events(
+            &request.to_string(),
+            Arc::new(move |event| {
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push(serde_json::from_str(event).unwrap())
+            }),
+        ))
+        .unwrap();
+        assert_eq!(response["error"]["code"], "process_failed", "{response}");
+        assert_eq!(response["error"]["details"], stderr, "{body:?}");
+
+        let events = events.lock().unwrap();
+        let started: Vec<_> = events
+            .iter()
+            .filter(|event| event["type"] == "started")
+            .collect();
+        assert_eq!(started.len(), 1, "{events:?}");
+        assert_eq!(started[0]["queryCategory"], "log");
+        assert!(
+            started[0]["arguments"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|arg| arg == "show"),
+            "{started:?}"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["type"] == "finished")
+                .count(),
+            1
+        );
+        let diagnostics: Vec<_> = events
+            .iter()
+            .filter(|event| event["type"] == "output" && event["stream"] == "stderr")
+            .map(|event| event["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(diagnostics, stderr.lines().collect::<Vec<_>>(), "{body:?}");
+    }
+}
+
+#[test]
+fn git_commit_files_preserves_multiline_git_diagnostics() {
+    let root = temporary_root("git-commit-file-diagnostics");
+    let _cleanup = Cleanup(root.clone());
+    repository(&root);
+    git(
+        &root,
+        &["commit", "--allow-empty", "-qm", "root commit"],
+        None,
+    );
+    let revision = git_text(&root, &["rev-parse", "HEAD"], None);
+    assert_multiline_git_diagnostics(
+        &root,
+        &revision,
+        json!({
+            "command": "git.commitFiles",
+            "timeoutMilliseconds": 30_000,
+            "gitExecution": {"consoleQueries": ["log"]},
+            "payload": {"root": root},
+        }),
+    );
+}
