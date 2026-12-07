@@ -89,6 +89,26 @@ impl HostFixture {
 }
 
 #[test]
+fn remote_git_commit_files_keeps_the_host_bytes_until_it_resolves_identity() {
+    let host = HostFixture::new();
+    let root = host.root.join("host");
+    let revision = super::git_commit_files::path_fixture(&root);
+    let data = host.call("git.commitFiles", json!({"commit": revision}));
+    let files = &data["files"];
+    super::git_commit_files::assert_legacy(files, &root, &revision);
+    assert_eq!(files[0]["literalPath"], "\"lead.txt");
+    let indistinguishable: Vec<_> = files
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|file| file["path"] == "replacement-�.txt")
+        .collect();
+    assert_eq!(indistinguishable.len(), 2);
+    assert_eq!(indistinguishable[0]["literalPath"], "replacement-�.txt");
+    assert!(indistinguishable[1].get("literalPath").is_none());
+}
+
+#[test]
 fn remote_build_detects_host_models_normalizes_diagnostics_and_invalidates_sync() {
     let host = HostFixture::new();
     let root = host.root.join("host");

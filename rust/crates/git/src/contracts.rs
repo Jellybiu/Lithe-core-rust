@@ -317,9 +317,22 @@ pub struct GitFileResponse {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-/// Deterministically ordered changed paths.
+/// One changed path reported by Git for a commit.
+pub struct GitCommitFileResponse {
+    /// Git's name-status code, including similarity scores and combined statuses.
+    pub status: String,
+    /// The spelling Git uses in line-oriented output, including any C-style quoting.
+    pub path: String,
+    /// The exact repository-relative path when Git's bytes are valid UTF-8.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub literal_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+/// Changed paths in Git's output order.
 pub struct GitFilesResponse {
-    pub(crate) files: Vec<GitFileResponse>,
+    pub(crate) files: Vec<GitCommitFileResponse>,
 }
 
 #[derive(Debug, Clone, Serialize)]
