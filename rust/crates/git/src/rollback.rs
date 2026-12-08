@@ -103,7 +103,7 @@ pub(super) fn verify_original_slot(
     let shares_slot = if source_type.is_file() && target_type.is_file() {
         fs::canonicalize(&source)? == fs::canonicalize(&target)?
     } else if source_type.is_symlink() && target_type.is_symlink() {
-        same_link_name(&source, &target)?
+        fs::same_symlink_entry(&source, &target)?
     } else {
         false
     };
@@ -118,40 +118,6 @@ pub(super) fn verify_original_slot(
 /// still determine whether the candidate is the selected rename destination.
 pub(super) fn folded_spelling(name: &str) -> String {
     name.nfd().default_case_fold().nfd().collect()
-}
-
-fn same_link_name(source: &Path, target: &Path) -> Result<bool, CoreError> {
-    let (Some(source_parent), Some(target_parent), Some(source_name), Some(target_name)) = (
-        source.parent(),
-        target.parent(),
-        source.file_name().and_then(|leaf| leaf.to_str()),
-        target.file_name().and_then(|leaf| leaf.to_str()),
-    ) else {
-        return Ok(false);
-    };
-    let folded = folded_spelling(target_name);
-    if folded_spelling(source_name) != folded
-        || fs::canonicalize(source_parent)? != fs::canonicalize(target_parent)?
-    {
-        return Ok(false);
-    }
-    // Both lookups found links. Verify a single matching directory entry
-    // because resolving either link could identify an unrelated shared target.
-    let mut matched = false;
-    for entry in fs::read_dir(target_parent)? {
-        let entry = entry?;
-        let leaf = entry.file_name();
-        if leaf
-            .to_str()
-            .is_some_and(|name| folded_spelling(name) == folded)
-        {
-            if matched || !entry.file_type()?.is_symlink() {
-                return Ok(false);
-            }
-            matched = true;
-        }
-    }
-    Ok(matched)
 }
 
 fn safe_path(path: &str) -> bool {

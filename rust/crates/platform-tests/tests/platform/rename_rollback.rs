@@ -287,6 +287,73 @@ fn rollback_accepts_unicode_spellings_of_one_dangling_link() {
 
 #[cfg(unix)]
 #[test]
+fn rollback_preserves_a_distinct_neighbor_of_a_case_only_symlink() {
+    use std::io::{ErrorKind, Write};
+    use std::os::unix::fs::MetadataExt;
+
+    let _deadline = Scope::begin(None, Some(15_000));
+    let original = "STRASSE.txt";
+    let moved = "strasse.txt";
+    let missing = Path::new("missing-target");
+    let repo = Repository::with_source(original, moved, None, |name| {
+        std::os::unix::fs::symlink(missing, name).unwrap();
+    });
+    let sibling = repo.root().join("Straße.txt");
+    let sibling = match fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&sibling)
+    {
+        Ok(mut entry) => {
+            entry.write_all(OTHER_BYTES).unwrap();
+            sibling
+        }
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            eprintln!("this volume also aliases Straße.txt; checking an ordinary neighbor");
+            let sibling = repo.root().join("unselected.txt");
+            fs::write(&sibling, OTHER_BYTES).unwrap();
+            sibling
+        }
+        Err(error) => panic!("creating the neighbor failed: {error}"),
+    };
+    let moved_entry = fs::symlink_metadata(repo.root().join(moved)).unwrap();
+    assert!(moved_entry.is_symlink());
+    assert_ne!(
+        fs::symlink_metadata(&sibling).unwrap().ino(),
+        moved_entry.ino()
+    );
+    match fs::symlink_metadata(repo.root().join(original)) {
+        Ok(old_entry) => {
+            assert!(old_entry.is_symlink());
+            assert_eq!(
+                (old_entry.dev(), old_entry.ino()),
+                (moved_entry.dev(), moved_entry.ino())
+            );
+        }
+        Err(error) => assert_eq!(error.kind(), ErrorKind::NotFound),
+    }
+
+    let before = repo.status();
+    let index = repo.index();
+    let prepared = repo.prepare_from(original, moved, "R ");
+    assert_eq!(repo.index(), index);
+    assert_eq!(repo.status(), before);
+    let response = repo.write(prepared.unwrap());
+    assert!(response.operation_error.is_none(), "{response:?}");
+    assert_eq!(response.exit_code, 0, "{}", response.output);
+    assert_eq!(fs::read_link(repo.root().join(original)).unwrap(), missing);
+    assert!(fs::read_dir(repo.root())
+        .unwrap()
+        .any(|entry| entry.unwrap().file_name() == original));
+    assert_eq!(fs::read(&sibling).unwrap(), OTHER_BYTES);
+    assert_eq!(
+        repo.status(),
+        format!("?? {}\n", sibling.file_name().unwrap().to_str().unwrap())
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn rollback_does_not_treat_a_hard_link_as_the_staged_name() {
     let _deadline = Scope::begin(None, Some(15_000));
     let repo = Repository::new(MOVED, None);

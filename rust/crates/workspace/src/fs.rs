@@ -173,14 +173,59 @@ fn remote_metadata(metadata: methods::FileMetadata) -> Metadata {
 pub fn symlink_metadata(path_value: impl AsRef<Path>) -> io::Result<Metadata> {
     let path_value = path_value.as_ref();
     match workspace::current() {
-        Some(host) => rpc::<methods::FileMetadata>(
-            &host,
-            methods::FS_STAT,
-            json!({"path": path(&host, path_value)?}),
-        )
-        .map(remote_metadata),
+        Some(host) => stat_on_host(&host, path_value).map(remote_metadata),
         None => std::fs::symlink_metadata(path_value).map(native_metadata),
     }
+}
+
+fn stat_on_host(host: &Host, candidate: &Path) -> io::Result<methods::FileMetadata> {
+    rpc(
+        host,
+        methods::FS_STAT,
+        json!({"path": path(host, candidate)?}),
+    )
+}
+
+/// Checks whether both paths name the same symlink in the workspace.
+/// The parent paths must resolve to one directory.
+pub fn same_symlink_entry(left: &Path, right: &Path) -> io::Result<bool> {
+    let (Some(left_parent), Some(right_parent)) = (left.parent(), right.parent()) else {
+        return Ok(false);
+    };
+    if left_parent != right_parent && canonicalize(left_parent)? != canonicalize(right_parent)? {
+        return Ok(false);
+    }
+    let Some(host) = workspace::current() else {
+        return lithe_platform::entries::same_symlink_entry(left, right);
+    };
+    let left = stat_on_host(&host, left)?;
+    let right = stat_on_host(&host, right)?;
+    let Some(revision) = left.revision.as_deref() else {
+        return Ok(false);
+    };
+    if left.kind != methods::FileKind::Symlink
+        || right.kind != methods::FileKind::Symlink
+        || right.revision.as_deref() != Some(revision)
+    {
+        return Ok(false);
+    }
+    // A revision is an object identity. Require exactly one observed name
+    // for that object in the shared parent to distinguish hard-link names.
+    let siblings: methods::ReadDirResult = rpc(
+        &host,
+        methods::FS_READ_DIR,
+        json!({"path": path(&host, right_parent)?}),
+    )?;
+    Ok(siblings.skipped_non_utf8 == 0
+        && siblings
+            .entries
+            .iter()
+            .filter(|entry| {
+                entry.metadata.kind == methods::FileKind::Symlink
+                    && entry.metadata.revision.as_deref() == Some(revision)
+            })
+            .count()
+            == 1)
 }
 
 /// Reads target metadata, resolving symbolic links on the owning host.

@@ -155,6 +155,92 @@ fn windows_link_target(target: &Path) -> PathBuf {
     }
 }
 
+/// Compares the identity of the symlink entries themselves.
+#[cfg(unix)]
+pub fn same_symlink_entry(left: &Path, right: &Path) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+
+    let left = std::fs::symlink_metadata(left)?;
+    let right = std::fs::symlink_metadata(right)?;
+    // Matching object IDs only identify a single name when both observations
+    // also establish that there is exactly one hard link.
+    Ok(left.is_symlink()
+        && right.is_symlink()
+        && left.nlink() == 1
+        && right.nlink() == 1
+        && left.ino() != 0
+        && (left.dev(), left.ino()) == (right.dev(), right.ino()))
+}
+
+/// Compares the two named reparse points while both handles are open.
+/// An available file ID and a single hard link are required.
+#[cfg(windows)]
+pub fn same_symlink_entry(left: &Path, right: &Path) -> io::Result<bool> {
+    let left = open_named_entry(left)?;
+    let right = open_named_entry(right)?;
+    let identity = single_symlink_file_id(&left)?;
+    Ok(identity.is_some() && identity == single_symlink_file_id(&right)?)
+}
+
+#[cfg(windows)]
+fn single_symlink_file_id(file: &std::fs::File) -> io::Result<Option<(u64, [u8; 16])>> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileIdInfo, FileStandardInfo, GetFileInformationByHandleEx, FILE_ID_INFO,
+        FILE_STANDARD_INFO,
+    };
+
+    if !file.metadata()?.is_symlink() {
+        return Ok(None);
+    }
+    let handle = file.as_raw_handle();
+    let mut standard = FILE_STANDARD_INFO::default();
+    // SAFETY: the handle is live and the buffer has the FileStandardInfo layout.
+    let available = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileStandardInfo,
+            std::ptr::from_mut(&mut standard).cast(),
+            std::mem::size_of::<FILE_STANDARD_INFO>() as u32,
+        )
+    };
+    if available == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if standard.NumberOfLinks != 1 || standard.DeletePending {
+        return Ok(None);
+    }
+
+    let mut identity = FILE_ID_INFO::default();
+    // SAFETY: the handle is live and the buffer has the FileIdInfo layout.
+    let available = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileIdInfo,
+            std::ptr::from_mut(&mut identity).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    if available == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let id = identity.FileId.Identifier;
+    Ok((id != [0; 16]).then_some((identity.VolumeSerialNumber, id)))
+}
+
+#[cfg(windows)]
+fn open_named_entry(path: &Path) -> io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+    };
+
+    std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+}
+
 /// Returns a directory's volume and object identifiers for comparison across opens.
 /// A link, junction, non-directory or filesystem without a usable identifier gives none.
 #[cfg(unix)]
@@ -168,16 +254,12 @@ pub fn directory_id(path: &Path) -> io::Result<Option<(u64, u64)>> {
 /// junction cannot claim the identity of its target.
 #[cfg(windows)]
 pub fn directory_id(path: &Path) -> io::Result<Option<(u64, u64)>> {
-    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_READ_ATTRIBUTES,
+        FILE_ATTRIBUTE_REPARSE_POINT,
     };
-    let directory = std::fs::OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)?;
+    let directory = open_named_entry(path)?;
     let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
     // SAFETY: the handle remains open for the call and the output has the requested layout.
     if unsafe { GetFileInformationByHandle(directory.as_raw_handle(), info.as_mut_ptr()) } == 0 {

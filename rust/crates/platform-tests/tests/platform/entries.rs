@@ -2,7 +2,9 @@
 //! on the host's file system.
 
 use crate::support::TempDir;
-use lithe_platform::entries::{create_symlink, directory_id, rename_no_replace};
+use lithe_platform::entries::{
+    create_symlink, directory_id, rename_no_replace, same_symlink_entry,
+};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
@@ -95,6 +97,50 @@ fn a_symlink_to_a_directory_lists_the_directory() {
         fs::read_to_string(link.join("inner.txt")).expect("through link"),
         "inner"
     );
+}
+
+#[test]
+fn symlink_entry_identity_survives_a_missing_target() {
+    let temp = TempDir::new("lithe link and alias");
+    let left = temp.path().join("draft");
+    let alias = temp.path().join("DRAFT");
+    let right = temp.path().join("neighbor");
+    let target = Path::new("target");
+    match create_symlink(target, &left) {
+        Ok(()) => {}
+        Err(error) if links_refused(&error) => return,
+        Err(error) => panic!("creating the link failed: {error}"),
+    }
+    create_symlink(target, &right).unwrap();
+
+    assert!(same_symlink_entry(&left, &left).unwrap());
+    assert!(!same_symlink_entry(&left, &right).unwrap());
+    match fs::symlink_metadata(&alias) {
+        Ok(_) => assert!(same_symlink_entry(&left, &alias).unwrap()),
+        Err(error) => assert_eq!(error.kind(), ErrorKind::NotFound),
+    }
+
+    fs::write(temp.path().join(target), b"content").unwrap();
+    assert!(same_symlink_entry(&left, &left).unwrap());
+    assert!(!same_symlink_entry(&left, &right).unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn two_hard_link_names_are_distinct_symlink_entries() {
+    use std::os::unix::fs::MetadataExt;
+
+    let temp = TempDir::new("lithe shared symlink inode");
+    let left = temp.path().join("left");
+    let right = temp.path().join("right");
+    create_symlink(Path::new("missing"), &left).unwrap();
+    fs::hard_link(&left, &right).unwrap();
+    let left_meta = fs::symlink_metadata(&left).unwrap();
+    let right_meta = fs::symlink_metadata(&right).unwrap();
+    assert!(left_meta.is_symlink() && right_meta.is_symlink());
+    assert_eq!(left_meta.ino(), right_meta.ino());
+    assert_eq!(left_meta.nlink(), 2);
+    assert!(!same_symlink_entry(&left, &right).unwrap());
 }
 
 #[test]
