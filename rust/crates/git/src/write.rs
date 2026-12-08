@@ -690,11 +690,32 @@ fn discard_paths(
     let mut case_moves = Vec::new();
     if !rename_sources.is_empty() {
         let selected: HashSet<_> = paths.iter().map(String::as_str).collect();
+        let mut candidates_by_spelling = None;
         for &original in rename_sources {
             if let Some(destination) = rollback::verify_original_slot(root, original, || {
                 let staged = match staged_moves.remove(original) {
                     Some(destination) => Some(destination),
-                    None => find_staged_case_destination(root, original)?,
+                    None => {
+                        let candidates = candidates_by_spelling.get_or_insert_with(|| {
+                            let mut by_spelling: HashMap<_, BTreeSet<_>> = HashMap::new();
+                            for &path in &selected {
+                                if !rename_sources.contains(path) {
+                                    by_spelling
+                                        .entry(rollback::folded_spelling(path))
+                                        .or_default()
+                                        .insert(path);
+                                }
+                            }
+                            by_spelling
+                        });
+                        let possible_targets = candidates.get(&rollback::folded_spelling(original));
+                        find_staged_case_destination(
+                            root,
+                            original,
+                            possible_targets,
+                            &literal_paths,
+                        )?
+                    }
                 };
                 Ok(staged.filter(|path| selected.contains(path.as_str())))
             })? {
@@ -795,19 +816,34 @@ fn discard_paths(
     Ok(final_response)
 }
 
-fn find_staged_case_destination(root: &str, original: &str) -> Result<Option<String>, CoreError> {
-    // When the two names land in different batches, Git sees independent
-    // delete/add records. Recheck just these case variants as one selection.
-    let args = [
+fn find_staged_case_destination(
+    root: &str,
+    original: &str,
+    possible_targets: Option<&BTreeSet<&str>>,
+    literal_paths: &[(String, String)],
+) -> Result<Option<String>, CoreError> {
+    let Some(targets) = possible_targets else {
+        return Ok(None);
+    };
+    let path_bytes = std::iter::once(original)
+        .chain(targets.iter().copied())
+        .map(|name| name.len() + 1)
+        .sum::<usize>();
+    if path_bytes > LS_FILES_PATHSPEC_BUDGET {
+        return Ok(None);
+    }
+    // Both literal paths must be present in one status request to recover
+    // the rename record. Git's icase pathspec can hide Unicode destinations.
+    let mut args = vec![
         "status".into(),
         "--porcelain=v2".into(),
         "-z".into(),
         "--untracked-files=no".into(),
         "--".into(),
-        format!(":(icase,literal){original}"),
+        original.to_owned(),
     ];
-    let environment = [("GIT_LITERAL_PATHSPECS".to_owned(), "0".to_owned())];
-    let status = execute_git_with_environment(root, &args, None, true, &environment)?;
+    args.extend(targets.iter().map(|name| name.to_string()));
+    let status = execute_git_with_environment(root, &args, None, true, literal_paths)?;
     if status.exit_code != 0 {
         return Err(CoreError::new(
             ErrorCode::ProcessFailed,
@@ -817,7 +853,9 @@ fn find_staged_case_destination(root: &str, original: &str) -> Result<Option<Str
     Ok(parse_status(status.stdout.as_bytes(), true)
         .into_iter()
         .find(|change| {
-            change.status.starts_with('R') && change.original_path.as_deref() == Some(original)
+            change.status.starts_with('R')
+                && change.original_path.as_deref() == Some(original)
+                && targets.contains(change.path.as_str())
         })
         .map(|change| change.path))
 }

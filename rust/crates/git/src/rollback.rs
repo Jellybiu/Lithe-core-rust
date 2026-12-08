@@ -4,6 +4,7 @@ use super::{
     execute_git_with_environment, is_safe_pathspec, parse_status, validate_root,
     LS_FILES_PATHSPEC_BUDGET,
 };
+use caseless::Caseless;
 use lithe_protocol::{CoreError, ErrorCode};
 use lithe_workspace::fs;
 use serde::{Deserialize, Serialize};
@@ -11,6 +12,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashSet};
 use std::io::ErrorKind;
 use std::path::Path;
+use unicode_normalization::UnicodeNormalization;
 
 const MAX_CHANGES: usize = 10_000;
 
@@ -112,16 +114,23 @@ pub(super) fn verify_original_slot(
     }
 }
 
+/// Finds candidate spellings of a name. The host lookup and Git records
+/// still determine whether the candidate is the selected rename destination.
+pub(super) fn folded_spelling(name: &str) -> String {
+    name.nfd().default_case_fold().nfd().collect()
+}
+
 fn same_link_name(source: &Path, target: &Path) -> Result<bool, CoreError> {
     let (Some(source_parent), Some(target_parent), Some(source_name), Some(target_name)) = (
         source.parent(),
         target.parent(),
-        source.file_name(),
-        target.file_name(),
+        source.file_name().and_then(|leaf| leaf.to_str()),
+        target.file_name().and_then(|leaf| leaf.to_str()),
     ) else {
         return Ok(false);
     };
-    if !source_name.eq_ignore_ascii_case(target_name)
+    let folded = folded_spelling(target_name);
+    if folded_spelling(source_name) != folded
         || fs::canonicalize(source_parent)? != fs::canonicalize(target_parent)?
     {
         return Ok(false);
@@ -130,8 +139,13 @@ fn same_link_name(source: &Path, target: &Path) -> Result<bool, CoreError> {
     // because resolving either link could identify an unrelated shared target.
     let mut matched = false;
     for entry in fs::read_dir(target_parent)? {
-        if entry?.file_name().eq_ignore_ascii_case(target_name) {
-            if matched {
+        let entry = entry?;
+        let leaf = entry.file_name();
+        if leaf
+            .to_str()
+            .is_some_and(|name| folded_spelling(name) == folded)
+        {
+            if matched || !entry.file_type()?.is_symlink() {
                 return Ok(false);
             }
             matched = true;

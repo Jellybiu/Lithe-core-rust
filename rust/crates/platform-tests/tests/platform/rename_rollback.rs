@@ -19,13 +19,26 @@ struct Repository(TempDir);
 
 impl Repository {
     fn new(destination: &str, padding: Option<&str>) -> Self {
+        Self::with_source(OLD, destination, padding, |path| {
+            fs::write(path, HEAD_BYTES).unwrap()
+        })
+    }
+
+    fn with_source(
+        source: &str,
+        destination: &str,
+        padding: Option<&str>,
+        populate: impl FnOnce(&Path),
+    ) -> Self {
         let repo = Self(TempDir::new("rename rollback filesystem"));
         repo.git(&["init", "-q", "--template="]);
         repo.git(&["config", "core.hooksPath", ".git/no-hooks"]);
         repo.git(&["config", "core.excludesFile", ".git/private-exclude"]);
         repo.git(&["config", "core.autocrlf", "false"]);
         repo.git(&["config", "status.renames", "true"]);
-        fs::write(repo.root().join(OLD), HEAD_BYTES).unwrap();
+        repo.git(&["config", "core.precomposeUnicode", "true"]);
+        repo.git(&["config", "core.quotePath", "false"]);
+        populate(&repo.root().join(source));
         if let Some(padding) = padding {
             fs::write(repo.root().join(padding), HEAD_BYTES).unwrap();
         }
@@ -41,8 +54,8 @@ impl Repository {
             "-qm",
             "add old name",
         ]);
-        repo.git(&["mv", "--", OLD, destination]);
-        assert_eq!(repo.status(), format!("R  {OLD} -> {destination}\n"));
+        repo.git(&["mv", "-f", "--", source, destination]);
+        assert_eq!(repo.status(), format!("R  {source} -> {destination}\n"));
         repo
     }
 
@@ -79,9 +92,18 @@ impl Repository {
     }
 
     fn prepare(&self, destination: &str, status: &str) -> Result<Value, CoreError> {
+        self.prepare_from(OLD, destination, status)
+    }
+
+    fn prepare_from(
+        &self,
+        source: &str,
+        destination: &str,
+        status: &str,
+    ) -> Result<Value, CoreError> {
         rollback_prepare_command(json!({
             "root": self.root(),
-            "changes": [{"path": destination, "originalPath": OLD, "status": status}]
+            "changes": [{"path": destination, "originalPath": source, "status": status}]
         }))
     }
 
@@ -208,4 +230,90 @@ fn rollback_handles_a_case_only_rename_across_status_batches() {
     assert_eq!(response.exit_code, 0, "{response:?}");
     assert_eq!(fs::read(repo.root().join(OLD)).unwrap(), HEAD_BYTES);
     assert_eq!(repo.status(), "");
+}
+
+#[test]
+fn rollback_joins_literal_unicode_names_split_between_batches() {
+    let _deadline = Scope::begin(None, Some(15_000));
+    let before = "öld.txt";
+    let after = "Öld.txt";
+    let padding = "q".repeat(100);
+    let repo = Repository::with_source(before, after, Some(&padding), |path| {
+        fs::write(path, HEAD_BYTES).unwrap();
+    });
+    let mut plan = repo.prepare_from(before, after, "R ").unwrap();
+    plan["steps"][0]["paths"]
+        .as_array_mut()
+        .unwrap()
+        .splice(1..1, std::iter::repeat_n(json!(padding), 180));
+
+    let result = repo.write(plan);
+    assert!(
+        result.operation_error.is_none(),
+        "rollback rejected the staged pair: {:?}",
+        result.operation_error
+    );
+    assert_eq!(result.exit_code, 0, "{}", result.output);
+    assert_eq!(fs::read(repo.root().join(before)).unwrap(), HEAD_BYTES);
+    assert!(fs::read_dir(repo.root())
+        .unwrap()
+        .any(|entry| entry.unwrap().file_name() == before));
+    assert_eq!(repo.status(), "");
+}
+
+#[cfg(unix)]
+#[test]
+fn rollback_accepts_unicode_spellings_of_one_dangling_link() {
+    let _deadline = Scope::begin(None, Some(15_000));
+    let before = "öld-link";
+    let after = "Öld-link";
+    let link_target = Path::new("not-present");
+    let repo = Repository::with_source(before, after, None, |path| {
+        std::os::unix::fs::symlink(link_target, path).unwrap();
+    });
+    let step = repo.prepare_from(before, after, "R ").unwrap();
+    let result = repo.write(step);
+    assert!(result.operation_error.is_none(), "{result:?}");
+    assert_eq!(result.exit_code, 0, "{}", result.output);
+    assert_eq!(
+        fs::read_link(repo.root().join(before)).unwrap(),
+        link_target
+    );
+    assert!(fs::read_dir(repo.root())
+        .unwrap()
+        .any(|entry| entry.unwrap().file_name() == before));
+    assert_eq!(repo.status(), "");
+}
+
+#[cfg(unix)]
+#[test]
+fn rollback_does_not_treat_a_hard_link_as_the_staged_name() {
+    let _deadline = Scope::begin(None, Some(15_000));
+    let repo = Repository::new(MOVED, None);
+    let destination = repo.root().join(MOVED);
+    fs::write(&destination, OTHER_BYTES).unwrap();
+    let step = repo.prepare(MOVED, "RM").unwrap();
+    let extra_entry = repo.root().join(ALIAS);
+    fs::hard_link(&destination, &extra_entry).unwrap();
+    let before = repo.status();
+    let index = repo.index();
+
+    let occupies_old_path = repo.root().join(OLD).try_exists().unwrap();
+    let candidate = repo.prepare(MOVED, "RM");
+    assert_eq!(repo.index(), index);
+    let result = repo.write(step);
+    if occupies_old_path {
+        assert_stale(candidate.unwrap_err());
+        assert_read_only(&result);
+        assert_stale(result.operation_error.unwrap());
+        assert_eq!(repo.index(), index);
+        assert_eq!(repo.status(), before);
+        assert_eq!(fs::read(destination).unwrap(), OTHER_BYTES);
+    } else {
+        assert!(candidate.is_ok(), "{candidate:?}");
+        assert!(result.operation_error.is_none(), "{result:?}");
+        assert_eq!(result.exit_code, 0, "{}", result.output);
+        assert_eq!(fs::read(repo.root().join(OLD)).unwrap(), HEAD_BYTES);
+    }
+    assert_eq!(fs::read(extra_entry).unwrap(), OTHER_BYTES);
 }
