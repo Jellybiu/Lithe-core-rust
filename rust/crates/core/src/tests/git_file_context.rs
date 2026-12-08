@@ -52,6 +52,37 @@ fn routes_a_nested_path_to_the_nested_repository() {
 }
 
 #[test]
+fn git_file_context_history_ignores_git_config_trace() {
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    // Scope the trace environment to one test executable. The regular history
+    // fixtures run against real Git under the same request dispatch as usual.
+    let mut test = Command::new(std::env::current_exe().unwrap());
+    test.env("GIT_TRACE", "1").args([
+        "--exact",
+        "tests::git_file_context::git_file_context_history_resolves_index_paths_in_the_selected_repository",
+    ]);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let result = lithe_git_host::run(
+        &mut test,
+        None,
+        || Instant::now() >= deadline,
+        || {},
+        |_, _| {},
+    );
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    assert!(
+        result.failure.is_none()
+            && result.status.is_some_and(|status| status.success())
+            && stdout.contains("test result: ok. 1 passed;"),
+        "traced Git history fixture failed ({:?}):\n{stdout}\n{}",
+        result.failure,
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[test]
 fn git_file_context_history_resolves_index_paths_in_the_selected_repository() {
     let workspace = Workspace::new();
     let root = workspace.root("first");

@@ -607,7 +607,7 @@ pub(super) fn git_bool_config(root: &str, key: &str) -> Result<bool, CoreError> 
                 .with_details(configured.output),
         );
     }
-    Ok(configured.output.trim() == "true")
+    Ok(configured.stdout.trim() == "true")
 }
 
 /// Builds the exact-comparison lookup key matching the repository's configured
