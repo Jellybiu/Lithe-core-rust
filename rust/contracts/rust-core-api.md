@@ -1680,7 +1680,8 @@ identities are rejected. `git.rollbackPrepare` also accepts `root` and checks
 selected identities using bounded literal-path Git status queries. It returns
 `invalid_request` with message `GIT_ROLLBACK_STALE_SELECTION` if a selected
 identity changed or a staged rename's original path is also reported as an
-untracked (`??`) or ignored (`!!`) worktree entry.
+untracked (`??`) or ignored (`!!`) worktree entry. Ignored file-level records cover
+paths excluded by a rule on their parent directory.
 Untracked directories are expanded to the untracked files observed at prepare
 time; a file created later is not included in the resulting deletion steps.
 The 10,000-entry limit applies to the input selection, not the number of files

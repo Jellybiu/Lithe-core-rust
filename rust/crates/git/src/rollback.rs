@@ -192,10 +192,10 @@ pub fn rollback_prepare_command(payload: Value) -> Result<Value, CoreError> {
             "-z".into(),
             "--untracked-files=all".into(),
         ];
-        // Git can restore over ignored files too. Only request these records
-        // in batches that contain the source of a staged rename.
+        // Query ignored files when a staged rename is present. File-level
+        // records are needed even when an ignore rule matches the parent.
         if include_ignored {
-            args.push("--ignored=matching".into());
+            args.push("--ignored=traditional".into());
         }
         args.push("--".into());
         args.append(paths);
@@ -318,27 +318,32 @@ mod tests {
     const EDITED_TEXT: &[u8] = b"edit at the destination\n";
     const RECREATED_TEXT: &[u8] = b"independent text at the source\n";
 
-    struct RenameRepository(PathBuf);
+    struct RenameRepository {
+        root: PathBuf,
+        source: &'static str,
+    }
 
     impl RenameRepository {
-        fn new(status: &str) -> Self {
+        fn new(status: &str, source: &'static str) -> Self {
             let path = std::env::temp_dir().join(format!(
                 "lithe-rollback-rename-{}-{}",
                 std::process::id(),
                 crate::TEMPORARY_INDEX_SEQUENCE.fetch_add(1, Ordering::Relaxed)
             ));
             fs::create_dir(&path).unwrap();
-            let repo = Self(path);
+            let repo = Self { root: path, source };
             repo.git(&["init", "-q", "--template="]);
             repo.git(&["config", "core.autocrlf", "false"]);
             repo.git(&["config", "status.renames", "true"]);
             // Control excludes and signing so global preferences cannot hide the fixture.
             repo.git(&["config", "core.excludesFile", ".git/info/exclude"]);
             repo.git(&["config", "core.hooksPath", ".git/no-hooks"]);
-            fs::create_dir_all(repo.0.join(".git/info")).unwrap();
-            fs::write(repo.0.join(".git/info/exclude"), b"").unwrap();
-            fs::write(repo.0.join(SOURCE), HEAD_TEXT).unwrap();
-            repo.git(&["add", "--", SOURCE]);
+            fs::create_dir_all(repo.root.join(".git/info")).unwrap();
+            fs::write(repo.root.join(".git/info/exclude"), b"").unwrap();
+            let source_file = repo.root.join(source);
+            fs::create_dir_all(source_file.parent().unwrap()).unwrap();
+            fs::write(source_file, HEAD_TEXT).unwrap();
+            repo.git(&["add", "--", source]);
             repo.git(&[
                 "-c",
                 "user.name=Rollback Fixture",
@@ -350,15 +355,15 @@ mod tests {
                 "-qm",
                 "initial",
             ]);
-            repo.git(&["mv", "--", SOURCE, DESTINATION]);
+            repo.git(&["mv", "--", source, DESTINATION]);
             if status == "RM" {
-                fs::write(repo.0.join(DESTINATION), EDITED_TEXT).unwrap();
+                fs::write(repo.root.join(DESTINATION), EDITED_TEXT).unwrap();
             }
             assert_eq!(
                 repo.porcelain(false),
-                format!("{status} {SOURCE} -> {DESTINATION}\n")
+                format!("{status} {source} -> {DESTINATION}\n")
             );
-            let head_blob = repo.git(&["rev-parse", "HEAD:Original.txt"]);
+            let head_blob = repo.git(&["rev-parse", &format!("HEAD:{source}")]);
             assert_eq!(
                 repo.index(),
                 format!("100644 {} 0\t{DESTINATION}\n", head_blob.trim())
@@ -367,7 +372,7 @@ mod tests {
         }
 
         fn git(&self, arguments: &[&str]) -> String {
-            let out = crate::run_git(&self.0, arguments).unwrap();
+            let out = crate::run_git(&self.root, arguments).unwrap();
             assert_eq!(
                 out.exit_code,
                 0,
@@ -380,7 +385,7 @@ mod tests {
         fn porcelain(&self, ignored: bool) -> String {
             let mut args = vec!["status", "--porcelain=v1", "--untracked-files=all"];
             if ignored {
-                args.push("--ignored=matching");
+                args.push("--ignored=traditional");
             }
             self.git(&args)
         }
@@ -389,46 +394,51 @@ mod tests {
             self.git(&["ls-files", "--stage"])
         }
 
-        fn recreate_source(&self, ignored: bool) {
-            if ignored {
-                fs::write(self.0.join(".git/info/exclude"), b"/Original.txt\n").unwrap();
+        fn recreate_source(&self, ignore_pattern: Option<&str>) {
+            if let Some(pattern) = ignore_pattern {
+                fs::write(self.root.join(".git/info/exclude"), format!("{pattern}\n")).unwrap();
             }
-            fs::write(self.0.join(SOURCE), RECREATED_TEXT).unwrap();
-            let preflight = if ignored { "!!" } else { "??" };
+            let source = self.root.join(self.source);
+            fs::create_dir_all(source.parent().unwrap()).unwrap();
+            fs::write(source, RECREATED_TEXT).unwrap();
+            let preflight = if ignore_pattern.is_some() { "!!" } else { "??" };
             assert!(self
                 .porcelain(true)
-                .contains(&format!("{preflight} {SOURCE}\n")));
+                .contains(&format!("{preflight} {}\n", self.source)));
         }
 
         fn prepare(&self, status: &str) -> Result<Value, CoreError> {
             rollback_prepare_command(json!({
-                "root": self.0,
-                "changes": [{"path": DESTINATION, "originalPath": SOURCE, "status": status}],
+                "root": self.root,
+                "changes": [{"path": DESTINATION, "originalPath": self.source, "status": status}],
             }))
         }
 
         fn execute(&self, step: &Value) -> Result<crate::GitCommandResponse, CoreError> {
             let mut request = step.clone();
-            request["root"] = json!(self.0);
+            request["root"] = json!(self.root);
             crate::test_request(request).and_then(crate::write)
         }
 
         fn assert_preserved(&self, status: &str, porcelain: &str, index: &str) {
             assert_eq!(self.porcelain(true), porcelain);
             assert_eq!(self.index(), index);
-            assert_eq!(fs::read(self.0.join(SOURCE)).unwrap(), RECREATED_TEXT);
+            assert_eq!(
+                fs::read(self.root.join(self.source)).unwrap(),
+                RECREATED_TEXT
+            );
             let destination = if status == "RM" {
                 EDITED_TEXT
             } else {
                 HEAD_TEXT
             };
-            assert_eq!(fs::read(self.0.join(DESTINATION)).unwrap(), destination);
+            assert_eq!(fs::read(self.root.join(DESTINATION)).unwrap(), destination);
         }
     }
 
     impl Drop for RenameRepository {
         fn drop(&mut self) {
-            if let Err(error) = fs::remove_dir_all(&self.0) {
+            if let Err(error) = fs::remove_dir_all(&self.root) {
                 eprintln!("Could not remove rollback fixture: {error}");
             }
         }
@@ -444,13 +454,13 @@ mod tests {
         for status in ["R ", "RM"] {
             for ignored in [false, true] {
                 let _deadline = lithe_protocol::cancellation::Scope::begin(None, Some(15_000));
-                let repo = RenameRepository::new(status);
-                repo.recreate_source(ignored);
+                let repo = RenameRepository::new(status, SOURCE);
+                repo.recreate_source(ignored.then_some("/Original.txt"));
                 let before = repo.porcelain(true);
                 let index = repo.index();
-                let raw_index = fs::read(repo.0.join(".git/index")).unwrap();
+                let raw_index = fs::read(repo.root.join(".git/index")).unwrap();
                 let result = repo.prepare(status);
-                assert_eq!(fs::read(repo.0.join(".git/index")).unwrap(), raw_index);
+                assert_eq!(fs::read(repo.root.join(".git/index")).unwrap(), raw_index);
                 repo.assert_preserved(status, &before, &index);
                 assert_stale(&result.expect_err("recreated source must invalidate preparation"));
             }
@@ -462,11 +472,11 @@ mod tests {
         for status in ["R ", "RM"] {
             for ignored in [false, true] {
                 let _deadline = lithe_protocol::cancellation::Scope::begin(None, Some(15_000));
-                let repo = RenameRepository::new(status);
+                let repo = RenameRepository::new(status, SOURCE);
                 let plan = repo.prepare(status).unwrap();
                 let step = &plan["steps"][0];
                 let index = repo.index();
-                repo.recreate_source(ignored);
+                repo.recreate_source(ignored.then_some("/Original.txt"));
                 let before = repo.porcelain(true);
                 let result = repo.execute(step).unwrap();
                 let error =
@@ -491,10 +501,44 @@ mod tests {
     }
 
     #[test]
+    fn an_ignored_parent_does_not_hide_the_recreated_rename_source() {
+        let _deadline = lithe_protocol::cancellation::Scope::begin(None, Some(15_000));
+        let repo = RenameRepository::new("RM", "sources/Original.txt");
+        fs::write(repo.root.join(".git/info/exclude"), b"/sources/\n").unwrap();
+        fs::create_dir_all(repo.root.join("sources")).unwrap();
+        fs::write(
+            repo.root.join("sources/sibling.txt"),
+            b"keep the ignored sibling\n",
+        )
+        .unwrap();
+
+        // An ignored sibling alone makes no claim on the selected source.
+        let prepared = repo.prepare("RM").unwrap();
+        repo.recreate_source(Some("/sources/"));
+        let before = repo.porcelain(true);
+        let index = repo.index();
+
+        assert_stale(
+            &repo
+                .prepare("RM")
+                .expect_err("a directory ignore must not hide the source at prepare"),
+        );
+        let response = repo.execute(&prepared["steps"][0]).unwrap();
+        assert_stale(&response.operation_error.unwrap());
+        assert_eq!(response.invocations.len(), 1);
+        assert_eq!(response.invocations[0].arguments[0], "status");
+        repo.assert_preserved("RM", &before, &index);
+        assert_eq!(
+            fs::read(repo.root.join("sources/sibling.txt")).unwrap(),
+            b"keep the ignored sibling\n"
+        );
+    }
+
+    #[test]
     fn write_checks_rename_sources_in_later_batches_before_restore() {
         let _deadline = lithe_protocol::cancellation::Scope::begin(None, Some(15_000));
-        let repo = RenameRepository::new("RM");
-        repo.recreate_source(true);
+        let repo = RenameRepository::new("RM", SOURCE);
+        repo.recreate_source(Some("/Original.txt"));
         let before = repo.porcelain(true);
         let index = repo.index();
 
@@ -529,7 +573,7 @@ mod tests {
         assert!(!first
             .arguments
             .iter()
-            .any(|arg| arg == "--ignored=matching"));
+            .any(|arg| arg.starts_with("--ignored")));
         assert!(second.arguments.iter().any(|arg| arg == SOURCE));
         assert!(second.stdout.contains("! Original.txt\0"));
         repo.assert_preserved("RM", &before, &index);
@@ -562,7 +606,7 @@ mod tests {
     fn prepared_staged_rename_without_recreated_source_restores_head() {
         for status in ["R ", "RM"] {
             let _deadline = lithe_protocol::cancellation::Scope::begin(None, Some(15_000));
-            let repo = RenameRepository::new(status);
+            let repo = RenameRepository::new(status, SOURCE);
             let plan = repo.prepare(status).unwrap();
             assert_eq!(
                 plan["steps"],
@@ -583,8 +627,8 @@ mod tests {
                     .collect::<Vec<_>>(),
                 ["status", "restore"]
             );
-            assert_eq!(fs::read(repo.0.join(SOURCE)).unwrap(), HEAD_TEXT);
-            assert!(!repo.0.join(DESTINATION).exists());
+            assert_eq!(fs::read(repo.root.join(SOURCE)).unwrap(), HEAD_TEXT);
+            assert!(!repo.root.join(DESTINATION).exists());
             assert!(repo.porcelain(false).is_empty());
             let head_blob = repo.git(&["rev-parse", "HEAD:Original.txt"]);
             assert_eq!(

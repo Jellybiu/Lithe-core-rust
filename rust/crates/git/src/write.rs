@@ -649,7 +649,8 @@ fn discard_paths(
             .iter()
             .any(|path| rename_sources.contains(path.as_str()))
         {
-            arguments.push("--ignored=matching".to_string());
+            // Directory ignore rules must still report the exact source file.
+            arguments.push("--ignored=traditional".to_string());
         }
         arguments.push("--".to_string());
         arguments.extend_from_slice(batch);
