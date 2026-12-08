@@ -24,7 +24,7 @@ pub(super) fn capture(
     workspace::current().map(|host| {
         let visible = options.visible;
         let session = &host.connection.session;
-        let params = parameters(
+        let mut params = parameters(
             &host,
             root,
             arguments,
@@ -33,6 +33,20 @@ pub(super) fn capture(
             options.environment,
         )?;
         let executable = params.argv.first().cloned();
+        if options.index_stdout.is_some() {
+            // A successful host exit can follow a bounded pipe drain. Require
+            // an empty field on Git's stdout so a truncated list cannot prove
+            // uniqueness. Pass every Git argument separately from the script.
+            params.argv.splice(
+                ..0,
+                [
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    r#""$@" && printf '\000'"#.into(),
+                    "lithe-index-query".into(),
+                ],
+            );
+        }
         let mut invocation = execution_events::Invocation::reported(visible);
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
@@ -61,7 +75,13 @@ pub(super) fn capture(
                             .with_details(error.to_string())
                         })?;
                         let (stream, target) = match event.stream {
-                            OutputStream::Stdout => (lithe_git_host::Stream::Stdout, &mut stdout),
+                            OutputStream::Stdout => {
+                                if let Some(observe) = &mut options.index_stdout {
+                                    observe(&bytes);
+                                    return Ok(());
+                                }
+                                (lithe_git_host::Stream::Stdout, &mut stdout)
+                            }
                             OutputStream::Stderr => (lithe_git_host::Stream::Stderr, &mut stderr),
                         };
                         if target.len() + bytes.len() > MAX_CAPTURE_BYTES {

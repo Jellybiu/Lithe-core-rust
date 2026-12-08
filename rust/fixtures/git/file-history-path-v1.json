@@ -152,6 +152,84 @@
         }
       ],
       "historyPath": "É�.GO"
+    },
+    {
+      "name": "long s index name for an ASCII request",
+      "path": "SOURCE.go",
+      "ignoreCase": true,
+      "index": [
+        "ſource.go"
+      ],
+      "historyPath": "ſource.go"
+    },
+    {
+      "name": "Kelvin index name for an ASCII request",
+      "path": "KEY.go",
+      "ignoreCase": true,
+      "index": [
+        "Key.go"
+      ],
+      "historyPath": "Key.go"
+    },
+    {
+      "name": "two spellings visible through different folds",
+      "path": "SOURCE.go",
+      "ignoreCase": true,
+      "index": [
+        "source.go",
+        "ſource.go"
+      ],
+      "historyPath": "SOURCE.go"
+    },
+    {
+      "name": "two Kelvin spellings visible through different folds",
+      "path": "KEY.go",
+      "ignoreCase": true,
+      "index": [
+        "key.go",
+        "Key.go"
+      ],
+      "historyPath": "KEY.go"
+    },
+    {
+      "name": "ASCII index name for a long s request",
+      "path": "ſource.go",
+      "ignoreCase": true,
+      "index": [
+        "SOURCE.go"
+      ],
+      "historyPath": "SOURCE.go"
+    },
+    {
+      "name": "Kelvin fold covers directory components only at full depth",
+      "path": "KEY/file.go",
+      "ignoreCase": true,
+      "index": [
+        "Key/file.go",
+        "key/nested/file.go",
+        "other/KEY/file.go"
+      ],
+      "historyPath": "Key/file.go"
+    },
+    {
+      "name": "byte exact ASCII path outranks the Kelvin spelling",
+      "path": "KEY.go",
+      "ignoreCase": true,
+      "index": [
+        "KEY.go",
+        "key.go",
+        "Key.go"
+      ],
+      "historyPath": "KEY.go"
+    },
+    {
+      "name": "case sensitive Git index does not fold long s",
+      "path": "SOURCE.go",
+      "ignoreCase": false,
+      "index": [
+        "ſource.go"
+      ],
+      "historyPath": "SOURCE.go"
     }
   ]
 }

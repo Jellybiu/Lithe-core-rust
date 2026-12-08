@@ -1,11 +1,11 @@
 //! `git.resolveFileContext` routes a path to the innermost repository that owns it.
 
-use super::support::temporary_root;
+use super::{git_commit_files::git, support::temporary_root};
 use crate::execute_json;
 use serde_json::{json, Value};
 use std::fs;
-use std::path::PathBuf;
-use std::process::Command;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 struct Workspace(PathBuf);
 
@@ -15,12 +15,7 @@ impl Workspace {
         for child in ["first", "first/nested"] {
             let directory = workspace.0.join(child);
             fs::create_dir_all(&directory).unwrap();
-            assert!(Command::new("git")
-                .args(["init", "-q"])
-                .current_dir(directory)
-                .status()
-                .unwrap()
-                .success());
+            git(&directory, &["init", "-q"], None);
         }
         workspace
     }
@@ -58,13 +53,14 @@ fn routes_a_nested_path_to_the_nested_repository() {
 
 #[test]
 fn git_file_context_history_resolves_index_paths_in_the_selected_repository() {
-    use super::git_commit_files::git;
-    use std::io::Write;
-    use std::path::Path;
-
     let workspace = Workspace::new();
     let root = workspace.root("first");
     let repository = Path::new(&root);
+    git(
+        repository,
+        &["config", "core.precomposeUnicode", "false"],
+        None,
+    );
     let blob = String::from_utf8(git(
         repository,
         &["hash-object", "-w", "--stdin"],
@@ -144,4 +140,73 @@ fn git_file_context_history_resolves_index_paths_in_the_selected_repository() {
     assert_eq!(response["ok"], false, "{response}");
     assert_eq!(response["error"]["code"], "invalid_request", "{response}");
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+pub(super) fn large_history_index(repository: &Path) -> &'static str {
+    git(repository, &["config", "core.ignorecase", "true"], None);
+    let blob = git(
+        repository,
+        &["hash-object", "-w", "--stdin"],
+        Some(b"fixture\n"),
+    );
+    let entry = format!("100644 {}\t", std::str::from_utf8(&blob).unwrap().trim());
+    let padding = "x".repeat(231);
+    // Each unrelated path takes 240 bytes including its NUL. The sole match
+    // follows 33,600,000 bytes in Git's byte-sorted index output.
+    let mut input = Vec::with_capacity(140_001 * (entry.len() + 240));
+    for number in 0..140_000 {
+        write!(input, "{entry}f{number:06}-{padding}\0").unwrap();
+    }
+    write!(input, "{entry}école.go\0").unwrap();
+    git(
+        repository,
+        &["update-index", "-z", "--index-info"],
+        Some(&input),
+    );
+    "école.go"
+}
+
+#[test]
+fn git_file_context_history_reads_the_match_after_the_capture_limit() {
+    let workspace = Workspace::new();
+    let root = workspace.root("first");
+    let expected = large_history_index(Path::new(&root));
+    let response: Value = serde_json::from_str(&execute_json(
+        &json!({
+            "id": "large-history-index", "command": "git.resolveFileContext",
+            "timeoutMilliseconds": 10_000,
+            "payload": {"root":root,"path":"ÉCOLE.go","forHistory":true},
+        })
+        .to_string(),
+    ))
+    .unwrap();
+    assert_eq!(response["ok"], true, "{response}");
+    assert_eq!(response["data"]["root"], root);
+    assert_eq!(response["data"]["path"], "ÉCOLE.go");
+    assert_eq!(response["data"]["historyPath"], expected);
+}
+
+#[test]
+fn git_file_context_history_preserves_the_ordinary_git_capture_limit() {
+    let workspace = Workspace::new();
+    let root = workspace.root("first");
+    large_history_index(Path::new(&root));
+    let response: Value = serde_json::from_str(&execute_json(
+        &json!({
+            "id": "ordinary-index-capture", "command": "git.command",
+            "timeoutMilliseconds": 12_000,
+            "payload": {"root":root,"arguments":["ls-files", "-z"]},
+        })
+        .to_string(),
+    ))
+    .unwrap();
+    assert_index_capture_limit(&response);
+}
+
+pub(super) fn assert_index_capture_limit(response: &Value) {
+    assert_eq!(response["error"]["code"], "process_failed");
+    assert_eq!(
+        response["error"]["message"],
+        "Git output exceeded the capture limit"
+    );
 }
