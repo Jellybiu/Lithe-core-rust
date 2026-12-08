@@ -286,6 +286,10 @@ pub struct GitWriteRequest {
     pub fetch_options: Option<GitFetchOptions>,
     #[serde(default)]
     pub(crate) paths: Vec<String>,
+    /// Nonempty subset of discardAll paths naming staged rename sources to
+    /// recheck for untracked or ignored worktree copies under the write lease.
+    #[serde(default)]
+    pub(crate) rename_sources: Option<Vec<String>>,
     #[serde(default)]
     pub(crate) reference: Option<String>,
     /// Preferred typed reference. Legacy callers may still use `reference` and

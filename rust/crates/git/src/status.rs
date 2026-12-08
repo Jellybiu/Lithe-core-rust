@@ -396,7 +396,12 @@ pub(crate) fn parse_status(output: &[u8], include_index_only_changes: bool) -> V
     while let Some(record) = records.next() {
         let record = String::from_utf8_lossy(record);
         let (status, submodule, path, original_path) = match record.as_bytes().first() {
-            Some(b'?') => ("??".to_string(), None, record[2..].to_string(), None),
+            Some(b'?') if record.starts_with("? ") => {
+                ("??".to_string(), None, record[2..].to_string(), None)
+            }
+            Some(b'!') if record.starts_with("! ") => {
+                ("!!".to_string(), None, record[2..].to_string(), None)
+            }
             Some(kind @ (b'1' | b'2' | b'u')) => {
                 // v2 headers have fixed field counts; the remaining path may
                 // contain whitespace. A rename's old path is the next NUL record.
@@ -440,19 +445,21 @@ pub(crate) fn parse_status(output: &[u8], include_index_only_changes: bool) -> V
         if !include_index_only_changes && x == 'A' && y == 'D' {
             continue;
         }
-        let can_toggle_staging = (x != ' ' && x != '?')
-            || submodule.as_ref().is_none_or(|s| s.commit_changed)
-            || x == 'U'
-            || y == 'U'
-            || y == 'D'
-            || (x == 'A' && y == 'A');
+        let ignored = status == "!!";
+        let can_toggle_staging = !ignored
+            && ((x != ' ' && x != '?')
+                || submodule.as_ref().is_none_or(|s| s.commit_changed)
+                || x == 'U'
+                || y == 'U'
+                || y == 'D'
+                || (x == 'A' && y == 'A'));
         changes.push(GitChange {
             can_toggle_staging,
             path,
             original_path,
             status,
-            staged: x != ' ' && x != '?',
-            worktree: y != ' ' && y != '?',
+            staged: !ignored && x != ' ' && x != '?',
+            worktree: !ignored && y != ' ' && y != '?',
             untracked: x == '?' && y == '?',
             submodule,
             untracked_file_count: None,

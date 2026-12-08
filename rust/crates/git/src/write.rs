@@ -95,6 +95,21 @@ fn write_with_trace(request: GitWriteRequest) -> Result<GitCommandResponse, Core
             "Commit state preconditions require a commit or push operation",
         ));
     }
+    let rename_sources = if let Some(sources) = &request.rename_sources {
+        let paths: HashSet<_> = request.paths.iter().map(String::as_str).collect();
+        if request.operation != "discardAll"
+            || sources.is_empty()
+            || sources.iter().any(|path| !paths.contains(path.as_str()))
+        {
+            return Err(CoreError::new(
+                ErrorCode::InvalidRequest,
+                "Rename sources must be a nonempty subset of discardAll paths",
+            ));
+        }
+        sources.iter().map(String::as_str).collect()
+    } else {
+        HashSet::new()
+    };
     let root = validate_root(&request.root)?;
     // Every typed writer shares the same repository lease, including linked
     // worktrees. Clone has no existing repository whose state it could race.
@@ -110,11 +125,11 @@ fn write_with_trace(request: GitWriteRequest) -> Result<GitCommandResponse, Core
         "unstage" => return unstage_paths(&root, &request.paths),
         "discard" => {
             let paths = validate_paths(&request.paths)?;
-            return discard_paths(&root, &paths, false);
+            return discard_paths(&root, &paths, false, &rename_sources);
         }
         "discardAll" => {
             let paths = validate_paths(&request.paths)?;
-            return discard_paths(&root, &paths, true);
+            return discard_paths(&root, &paths, true, &rename_sources);
         }
         "stageAll" => arguments = vec!["add".into(), "--all".into()],
         "commit" => {
@@ -613,6 +628,7 @@ fn discard_paths(
     root: &str,
     paths: &[String],
     include_staged: bool,
+    rename_sources: &HashSet<&str>,
 ) -> Result<GitCommandResponse, CoreError> {
     let mut tracked = Vec::new();
     let mut untracked = Vec::new();
@@ -628,8 +644,14 @@ fn discard_paths(
             "--porcelain=v2".to_string(),
             "-z".to_string(),
             "--untracked-files=all".to_string(),
-            "--".to_string(),
         ];
+        if batch
+            .iter()
+            .any(|path| rename_sources.contains(path.as_str()))
+        {
+            arguments.push("--ignored=matching".to_string());
+        }
+        arguments.push("--".to_string());
         arguments.extend_from_slice(batch);
         let status = execute_git_with_environment(root, &arguments, None, true, &literal_paths)?;
         if status.exit_code != 0 {
@@ -638,10 +660,20 @@ fn discard_paths(
         // The shared parser consumes rename source records too; a source name
         // beginning with `?? ` must not be mistaken for an untracked path.
         for change in parse_status(status.stdout.as_bytes(), true) {
-            if change.untracked {
-                untracked_paths.insert(change.path);
-            } else {
-                tracked_paths.insert(change.path);
+            match change.status.as_str() {
+                // Both rename paths may fall in different status batches. Check
+                // the observed disk entry against the prepared source, even
+                // when this batch has no rename record of its own.
+                "??" | "!!" if rename_sources.contains(change.path.as_str()) => {
+                    return Err(rollback::stale_selection());
+                }
+                "!!" => {}
+                "??" => {
+                    untracked_paths.insert(change.path);
+                }
+                _ => {
+                    tracked_paths.insert(change.path);
+                }
             }
         }
         final_response = status;
