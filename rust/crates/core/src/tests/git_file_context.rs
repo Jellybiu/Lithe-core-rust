@@ -59,6 +59,7 @@ fn routes_a_nested_path_to_the_nested_repository() {
 #[test]
 fn git_file_context_history_resolves_index_paths_in_the_selected_repository() {
     use super::git_commit_files::git;
+    use std::io::Write;
     use std::path::Path;
 
     let workspace = Workspace::new();
@@ -76,6 +77,7 @@ fn git_file_context_history_resolves_index_paths_in_the_selected_repository() {
     ))
     .unwrap();
 
+    let mut mismatches = Vec::new();
     for case in fixture["cases"].as_array().unwrap() {
         let name = case["name"].as_str().unwrap();
         let ignore_case = if case["ignoreCase"] == true {
@@ -90,10 +92,21 @@ fn git_file_context_history_resolves_index_paths_in_the_selected_repository() {
         );
         git(repository, &["read-tree", "--empty"], None);
         let mut entries = Vec::new();
-        for path in case["index"].as_array().unwrap() {
-            entries.extend_from_slice(
-                format!("100644 {blob}\t{}\0", path.as_str().unwrap()).as_bytes(),
-            );
+        for entry in case["index"].as_array().unwrap() {
+            let stage = entry["stage"].as_u64().unwrap_or(0);
+            write!(&mut entries, "100644 {blob} {stage}\t").unwrap();
+            if let Some(path) = entry.as_str().or_else(|| entry["path"].as_str()) {
+                entries.extend_from_slice(path.as_bytes());
+            } else {
+                entries.extend(
+                    entry["bytes"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|byte| u8::try_from(byte.as_u64().unwrap()).unwrap()),
+                );
+            }
+            entries.push(0);
         }
         git(
             repository,
@@ -110,10 +123,14 @@ fn git_file_context_history_resolves_index_paths_in_the_selected_repository() {
         .unwrap();
         assert_eq!(response["ok"], true, "{name}: {response}");
         assert_eq!(response["data"]["path"], case["path"], "{name}");
-        assert_eq!(
-            response["data"]["historyPath"], case["historyPath"],
-            "{name}: {response}"
-        );
+        assert_eq!(response["data"]["root"], root, "{name}");
+        assert_eq!(response["data"]["ownership"], "git", "{name}");
+        if response["data"]["historyPath"] != case["historyPath"] {
+            mismatches.push(format!(
+                "{name}: returned {}, expected {}",
+                response["data"]["historyPath"], case["historyPath"]
+            ));
+        }
     }
 
     let response: Value = serde_json::from_str(&execute_json(
@@ -126,4 +143,5 @@ fn git_file_context_history_resolves_index_paths_in_the_selected_repository() {
     .unwrap();
     assert_eq!(response["ok"], false, "{response}");
     assert_eq!(response["error"]["code"], "invalid_request", "{response}");
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }

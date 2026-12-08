@@ -3,7 +3,9 @@
 use lithe_platform::paths::slash_separated;
 use lithe_platform::Platform;
 use lithe_protocol::{CoreError, ErrorCode};
+use regex::bytes::Regex;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Deserialize)]
@@ -157,17 +159,56 @@ pub fn resolve(request: Request) -> Result<Option<Context>, CoreError> {
     }))
 }
 
-// Git supplies case-insensitive candidates. The NUL fields retain each spelling,
-// and a pathspec that also names a directory must not select files below it.
 fn indexed_history_path(root: &str, path: &str) -> Result<String, CoreError> {
-    let arguments = [
+    let narrow = read_index_paths(root, Some(path))?;
+    let depth = path.bytes().filter(|&byte| byte == b'/').count();
+    let narrow_paths = || {
+        index_paths(&narrow).filter(move |candidate| {
+            !candidate.is_empty() && candidate.iter().filter(|&&byte| byte == b'/').count() == depth
+        })
+    };
+    let matched = preferred_index_path(path, narrow_paths());
+    let ascii = path.is_ascii();
+    if matched == Some(path) || (ascii && matched.is_none()) {
+        return Ok(path.to_owned());
+    }
+    if !super::commits::git_bool_config(root, "core.ignorecase")? {
+        return Ok(path.to_owned());
+    }
+    if ascii {
+        return Ok(matched.unwrap_or(path).to_owned());
+    }
+
+    // Git's narrow pathspec can miss a Unicode spelling even when it found
+    // another candidate. Establish uniqueness from one complete index read.
+    let same_spelling =
+        Regex::new(&format!(r"(?i)\A{}\z", regex::escape(path))).map_err(|error| {
+            CoreError::new(ErrorCode::InvalidRequest, "Invalid Git history path")
+                .with_details(error.to_string())
+        })?;
+    let complete = read_index_paths(root, None)?;
+    // Preserve matches Git identified if they are still in the latest index.
+    let git_matches: HashSet<_> = narrow_paths().collect();
+    let matches = index_paths(&complete)
+        .filter(|candidate| git_matches.contains(candidate) || same_spelling.is_match(candidate));
+    Ok(preferred_index_path(path, matches)
+        .unwrap_or(path)
+        .to_owned())
+}
+
+fn read_index_paths(root: &str, path: Option<&str>) -> Result<Vec<u8>, CoreError> {
+    let mut arguments = vec![
         "ls-files".to_string(),
         "--cached".to_string(),
         "--full-name".to_string(),
         "-z".to_string(),
-        "--".to_string(),
-        super::commits::format_literal_pathspec(path, true),
     ];
+    if let Some(path) = path {
+        arguments.extend([
+            "--".to_string(),
+            super::commits::format_literal_pathspec(path, true),
+        ]);
+    }
     let output = super::capture_git_with_options(root, &arguments, None, true)?;
     if output.exit_code != 0 {
         return Err(
@@ -175,18 +216,26 @@ fn indexed_history_path(root: &str, path: &str) -> Result<String, CoreError> {
                 .with_details(output.into_command_response(&arguments).output),
         );
     }
-    let depth = path.bytes().filter(|&byte| byte == b'/').count();
+    Ok(output.stdout)
+}
+
+fn index_paths(output: &[u8]) -> impl Iterator<Item = &[u8]> {
+    output
+        .split_inclusive(|&byte| byte == 0)
+        .filter_map(|field| field.strip_suffix(b"\0"))
+}
+
+// Compare raw identities so repeated conflict stages count once and a lossy
+// display spelling cannot stand in for the actual Git path.
+fn preferred_index_path<'a>(
+    path: &'a str,
+    matches: impl Iterator<Item = &'a [u8]>,
+) -> Option<&'a str> {
     let mut alternative = None;
     let mut ambiguous = false;
-    for field in output.stdout.split_inclusive(|&byte| byte == 0) {
-        let Some(candidate) = field.strip_suffix(b"\0") else {
-            continue;
-        };
+    for candidate in matches {
         if candidate == path.as_bytes() {
-            return Ok(path.to_owned());
-        }
-        if candidate.is_empty() || candidate.iter().filter(|&&byte| byte == b'/').count() != depth {
-            continue;
+            return Some(path);
         }
         match alternative {
             None => alternative = Some(candidate),
@@ -194,14 +243,10 @@ fn indexed_history_path(root: &str, path: &str) -> Result<String, CoreError> {
             Some(_) => {}
         }
     }
-    if !ambiguous {
-        if let Some(alternative) = alternative.and_then(super::parse::trusted_commit_path) {
-            if super::commits::git_bool_config(root, "core.ignorecase")? {
-                return Ok(alternative.to_owned());
-            }
-        }
+    if ambiguous {
+        return None;
     }
-    Ok(path.to_owned())
+    alternative.and_then(super::parse::trusted_commit_path)
 }
 
 #[cfg(test)]
