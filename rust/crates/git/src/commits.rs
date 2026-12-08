@@ -211,31 +211,30 @@ pub(crate) fn parse_commit_lookup(output: &str) -> Option<GitCommitLookupRespons
     })
 }
 
-/// Lists workspace-relative files changed by one commit.
+/// Lists files changed by one commit, retaining Git's display spelling and byte identity.
 pub fn commit_files(request: GitCommitFilesRequest) -> Result<GitFilesResponse, CoreError> {
     let root = validate_root(&request.root)?;
     validate_revision(&request.commit)?;
-    let response = readonly_command(GitCommandRequest {
-        root,
-        arguments: vec![
-            "-c".to_string(),
-            "core.quotepath=false".to_string(),
-            "show".to_string(),
-            "--pretty=format:".to_string(),
-            "--name-status".to_string(),
-            "--find-renames".to_string(),
-            request.commit,
-        ],
-        input: None,
-    })?;
-    if response.exit_code != 0 {
+    let arguments = [
+        "-c".to_string(),
+        "core.quotepath=false".to_string(),
+        "show".to_string(),
+        "--pretty=format:".to_string(),
+        "--name-status".to_string(),
+        "--find-renames".to_string(),
+        "-z".to_string(),
+        request.commit,
+    ];
+    let (output, scope) = capture_git_with_repository_setup(&root, &arguments)?;
+    if output.exit_code != 0 {
         return Err(
             CoreError::new(ErrorCode::ProcessFailed, "Git commit files failed")
-                .with_details(response.output),
+                .with_details(output.into_command_response(&arguments).output),
         );
     }
+
     Ok(GitFilesResponse {
-        files: parse_name_status(&response.output),
+        files: parse_commit_name_status(&output.stdout, scope),
     })
 }
 

@@ -170,15 +170,15 @@ pub use write::*;
 
 use crate::contracts::{
     GitBlameLineResponse, GitBlameResponse, GitChange, GitCheckoutPreflightResponse,
-    GitCommitLookupResponse, GitCommitResponse, GitComparisonResponse, GitConflictMarkerResponse,
-    GitDiffFileResponse, GitDiffHunkResponse, GitDiffResponse, GitDiffRowResponse,
-    GitDiffUnifiedLineResponse, GitFileResponse, GitFilesResponse, GitIntegrationPreflightResponse,
-    GitLineHistoryCommit, GitLineHistoryRange, GitLineHistoryResponse, GitLineHistoryUnmappedLine,
-    GitOperationStateResponse, GitPullPreflightResponse, GitPushPreviewResponse,
-    GitPushTagResponse, GitPushTargetKind, GitReferenceResponse, GitStashResponse,
-    GitStashesResponse, GitStatusResponse, GitWatchContextResponse, GitWorktreeResponse,
-    GitWorktreesResponse, WorkspaceRepositoriesResponse, WorkspaceRepositoryResponse,
-    WorkspaceRepositoryRole,
+    GitCommitFileResponse, GitCommitLookupResponse, GitCommitResponse, GitComparisonResponse,
+    GitConflictMarkerResponse, GitDiffFileResponse, GitDiffHunkResponse, GitDiffResponse,
+    GitDiffRowResponse, GitDiffUnifiedLineResponse, GitFileResponse, GitFilesResponse,
+    GitIntegrationPreflightResponse, GitLineHistoryCommit, GitLineHistoryRange,
+    GitLineHistoryResponse, GitLineHistoryUnmappedLine, GitOperationStateResponse,
+    GitPullPreflightResponse, GitPushPreviewResponse, GitPushTagResponse, GitPushTargetKind,
+    GitReferenceResponse, GitStashResponse, GitStashesResponse, GitStatusResponse,
+    GitWatchContextResponse, GitWorktreeResponse, GitWorktreesResponse,
+    WorkspaceRepositoriesResponse, WorkspaceRepositoryResponse, WorkspaceRepositoryRole,
 };
 use lithe_protocol::{CoreError, ErrorCode};
 use lithe_workspace::fs;

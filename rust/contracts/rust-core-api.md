@@ -1363,6 +1363,27 @@ Errors are not treated as a reason to use the active repository. The command is
 read-only, observes the remote workspace IO boundary, and does not cache ownership.
 Windows `remote://` and `wsl://` URI adapters retain their existing host routing.
 
+`git.commitFiles` accepts `{ root, commit }` and returns
+`{ files: [{ status, path, literalPath? }] }` in Git's name-status order.
+`status` is Git's full code and `path` keeps the line-oriented
+display spelling from `git -c core.quotepath=false show --pretty=format: --name-status --find-renames`,
+including C-style quotes and escapes. For renames and copies both path fields
+refer to the destination; for deletions they refer to the deleted entry.
+The query runs in the supplied directory and preserves Git's merge and diff
+scope, including `diff.relative`. It reads Git's setup and NUL name-status
+output from that same invocation. `literalPath` is present when Git proves
+the invocation has no repository subdirectory prefix and the target path can
+be decoded losslessly as UTF-8. Pass a repository root, linked worktree root,
+or bare repository to obtain the Git tree path without quoting or normalization.
+A subdirectory, missing or inconclusive setup, or non-UTF-8 path bytes leaves
+only the compatible display `path`. Use `literalPath` for exact comparisons with
+`git.resolveFileContext.path`. A display value can coincide with a different
+tree path.
+
+The [repository scope](../fixtures/git/commit-files-literal-path-v1.json) and
+[response](../fixtures/git/commit-files-response-v1.json) fixtures record the
+shape and the presence or omission of the optional field.
+
 `git.command` and typed Git writers share the repository's write lease, including
 linked worktrees. A competing request fails with `invalid_request` while a writer
 is active; it does not wait behind a mutex outside its cancellation deadline.

@@ -1,6 +1,9 @@
 //! Executes the existing Git engine's invocations on its request-scoped host.
 
-use super::{command_trace, execution_events, execution_policy, GitProcessOutput};
+use super::{
+    command_trace, execution_events, execution_policy, finish_repository_setup, CaptureOptions,
+    GitProcessOutput,
+};
 use lithe_protocol::{CoreError, ErrorCode};
 use lithe_remote::protocol::methods::{self, EnvironmentSource, OutputStream, SpawnParams};
 use lithe_workspace::{self as workspace, host as workspace_host};
@@ -15,20 +18,19 @@ pub(super) fn capture(
     root: &str,
     arguments: &[String],
     input: Option<&str>,
-    disable_optional_locks: bool,
-    environment: &[(String, String)],
-    visible: bool,
+    options: &mut CaptureOptions<'_>,
     trace: &mut command_trace::Trace,
 ) -> Option<Result<GitProcessOutput, CoreError>> {
     workspace::current().map(|host| {
+        let visible = options.visible;
         let session = &host.connection.session;
         let params = parameters(
             &host,
             root,
             arguments,
             input.is_some(),
-            disable_optional_locks,
-            environment,
+            options.disable_optional_locks,
+            options.environment,
         )?;
         let executable = params.argv.first().cloned();
         let mut invocation = execution_events::Invocation::reported(visible);
@@ -58,10 +60,9 @@ pub(super) fn capture(
                             )
                             .with_details(error.to_string())
                         })?;
-                        let target = if event.stream == OutputStream::Stdout {
-                            &mut stdout
-                        } else {
-                            &mut stderr
+                        let (stream, target) = match event.stream {
+                            OutputStream::Stdout => (lithe_git_host::Stream::Stdout, &mut stdout),
+                            OutputStream::Stderr => (lithe_git_host::Stream::Stderr, &mut stderr),
                         };
                         if target.len() + bytes.len() > MAX_CAPTURE_BYTES {
                             return Err(CoreError::new(
@@ -70,15 +71,12 @@ pub(super) fn capture(
                             ));
                         }
                         target.extend_from_slice(&bytes);
-                        if let Some(invocation) = &mut invocation {
-                            invocation.output(
-                                if event.stream == OutputStream::Stdout {
-                                    lithe_git_host::Stream::Stdout
-                                } else {
-                                    lithe_git_host::Stream::Stderr
-                                },
-                                &bytes,
-                            );
+                        if options.repository_scope.is_none()
+                            || matches!(stream, lithe_git_host::Stream::Stdout)
+                        {
+                            if let Some(invocation) = &mut invocation {
+                                invocation.output(stream, &bytes);
+                            }
                         }
                     }
                     _ => {}
@@ -91,6 +89,11 @@ pub(super) fn capture(
             .ok()
             .and_then(|value| value["exitCode"].as_i64())
             .and_then(|code| i32::try_from(code).ok());
+        let stderr = finish_repository_setup(
+            stderr,
+            options.repository_scope.as_deref_mut(),
+            invocation.as_mut(),
+        );
         trace.observe(exit, &stderr);
         if let Some(invocation) = invocation {
             let expected =

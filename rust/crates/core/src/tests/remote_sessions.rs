@@ -89,6 +89,62 @@ impl HostFixture {
 }
 
 #[test]
+fn remote_git_commit_files_keeps_the_host_bytes_until_it_resolves_identity() {
+    let host = HostFixture::new();
+    let root = host.root.join("host");
+    let revision = super::git_commit_files::path_fixture(&root);
+    let data = host.call("git.commitFiles", json!({"commit": revision}));
+    let files = &data["files"];
+    super::git_commit_files::assert_legacy(files, &root, &revision);
+    assert_eq!(files[0]["literalPath"], "\"lead.txt");
+    let indistinguishable: Vec<_> = files
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|file| file["path"] == "replacement-�.txt")
+        .collect();
+    assert_eq!(indistinguishable.len(), 2);
+    assert_eq!(indistinguishable[0]["literalPath"], "replacement-�.txt");
+    assert!(indistinguishable[1].get("literalPath").is_none());
+}
+
+#[test]
+fn remote_git_commit_files_proves_repository_scope_on_the_host() {
+    use super::git_commit_files::{
+        assert_legacy, assert_multiline_git_diagnostics, scope_cases, scope_fixture,
+    };
+
+    let host = HostFixture::new();
+    let root = host.root.join("host");
+    let revision = scope_fixture(&root);
+    for case in scope_cases() {
+        let relative = case["request"]["root"].as_str().unwrap();
+        let data = host.request(
+            "git.commitFiles",
+            json!({"root": host.root.join("placeholder").join(relative), "commit": revision}),
+        );
+        assert_legacy(&data["files"], &root.join(relative), &revision);
+        assert_eq!(data, case["expected"], "{}", case["name"]);
+    }
+
+    assert_multiline_git_diagnostics(
+        &root.join("repo"),
+        &revision,
+        json!({
+            "command": "git.commitFiles",
+            "timeoutMilliseconds": 30_000,
+            "gitExecution": {"consoleQueries": ["log"]},
+            "remoteWorkspace": {
+                "sessionId": host.id,
+                "localRoot": host.root.join("placeholder"),
+                "remoteRoot": root,
+            },
+            "payload": {"root": host.root.join("placeholder/repo")},
+        }),
+    );
+}
+
+#[test]
 fn remote_build_detects_host_models_normalizes_diagnostics_and_invalidates_sync() {
     let host = HostFixture::new();
     let root = host.root.join("host");
