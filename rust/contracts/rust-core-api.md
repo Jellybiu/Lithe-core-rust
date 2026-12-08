@@ -1363,7 +1363,15 @@ Errors are not treated as a reason to use the active repository. The command is
 read-only, observes the remote workspace IO boundary, and does not cache ownership.
 Windows `remote://` and `wsl://` URI adapters retain their existing host routing.
 
-`git.commitFiles` accepts `{ root, commit }` and returns
+With `forHistory: true`, the resolved checkout must be the selected repository
+root. The response includes `historyPath` alongside the original worktree path.
+An exact tracked index spelling wins. With `core.ignorecase` enabled, one
+case-insensitive spelling of the complete path can supply the identity. An
+absent or ambiguous index match keeps the validated worktree spelling.
+Directory descendants and repeated index stages do not add path identities.
+See [index identity vectors](../fixtures/git/file-history-path-v1.json).
+
+`git.commitFiles` accepts `{ root, commit, exactPath? }` and returns
 `{ files: [{ status, path, literalPath? }] }` in Git's name-status order.
 `status` is Git's full code and `path` keeps the line-oriented
 display spelling from `git -c core.quotepath=false show --pretty=format: --name-status --find-renames`,
@@ -1376,9 +1384,18 @@ the invocation has no repository subdirectory prefix and the target path can
 be decoded losslessly as UTF-8. Pass a repository root, linked worktree root,
 or bare repository to obtain the Git tree path without quoting or normalization.
 A subdirectory, missing or inconclusive setup, or non-UTF-8 path bytes leaves
-only the compatible display `path`. Use `literalPath` for exact comparisons with
-`git.resolveFileContext.path`. A display value can coincide with a different
+only the compatible display `path`. A display value can coincide with a different
 tree path.
+
+An `exactPath` request requires repository-root scope confirmed by that same
+Git invocation. It keeps records whose raw destination path matches byte for
+byte, and true rename records whose raw source matches. A copy matches by its
+destination. Each field must independently provide a valid UTF-8 repository
+path to participate in matching. Combined merge records match their one
+reported path. The row stays in Git's order and its display and literal fields
+still describe the destination, or the deleted path for a deletion. With no
+exact request, the existing display projection applies.
+See [exact commit paths](../fixtures/git/commit-files-exact-path-v1.json).
 
 The [repository scope](../fixtures/git/commit-files-literal-path-v1.json) and
 [response](../fixtures/git/commit-files-response-v1.json) fixtures record the

@@ -215,6 +215,13 @@ pub(crate) fn parse_commit_lookup(output: &str) -> Option<GitCommitLookupRespons
 pub fn commit_files(request: GitCommitFilesRequest) -> Result<GitFilesResponse, CoreError> {
     let root = validate_root(&request.root)?;
     validate_revision(&request.commit)?;
+    let exact = request.exact_path.as_deref();
+    if exact.is_some_and(|path| parse::trusted_commit_path(path.as_bytes()).is_none()) {
+        return Err(CoreError::new(
+            ErrorCode::InvalidRequest,
+            "Invalid Git history path",
+        ));
+    }
     let arguments = [
         "-c".to_string(),
         "core.quotepath=false".to_string(),
@@ -233,8 +240,14 @@ pub fn commit_files(request: GitCommitFilesRequest) -> Result<GitFilesResponse, 
         );
     }
 
+    if exact.is_some() && scope != GitRepositoryScope::RepositoryRoot {
+        return Err(CoreError::new(
+            ErrorCode::InvalidRequest,
+            "Exact Git history requires a confirmed repository root",
+        ));
+    }
     Ok(GitFilesResponse {
-        files: parse_commit_name_status(&output.stdout, scope),
+        files: parse_commit_name_status(&output.stdout, scope, exact),
     })
 }
 
@@ -565,7 +578,8 @@ fn normalize_comparison_pathspec(pathspec: &str, platform: lithe_platform::Platf
     }
 }
 
-fn format_literal_pathspec(pathspec: &str, ignore_case: bool) -> String {
+/// Formats a pathspec that protects the filename's literal characters.
+pub(super) fn format_literal_pathspec(pathspec: &str, ignore_case: bool) -> String {
     if ignore_case {
         format!(":(literal,icase){pathspec}")
     } else {
@@ -573,7 +587,8 @@ fn format_literal_pathspec(pathspec: &str, ignore_case: bool) -> String {
     }
 }
 
-fn git_bool_config(root: &str, key: &str) -> Result<bool, CoreError> {
+/// Reads one Git boolean, treating an unset key as false.
+pub(super) fn git_bool_config(root: &str, key: &str) -> Result<bool, CoreError> {
     let root = validate_root(root)?;
     let arguments = [
         "config".to_string(),

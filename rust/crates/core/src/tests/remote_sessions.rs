@@ -651,6 +651,16 @@ fn remote_file_context_uses_host_repository_and_preserves_placeholder_identity()
     assert_eq!(context["root"], json!(host.root.join("placeholder/nested")));
     assert_eq!(context["path"], "missing/file.txt");
     assert_eq!(context["ownership"], "git");
+    std::fs::write(host.root.join("host/config.go"), "fixture").unwrap();
+    host.git(&["config", "core.ignorecase", "true"]);
+    host.git(&["add", "--", "config.go"]);
+    let history = host.call(
+        "git.resolveFileContext",
+        json!({"path": "CONFIG.go", "forHistory": true}),
+    );
+    assert_eq!(history["root"], json!(host.root.join("placeholder")));
+    assert_eq!(history["path"], "CONFIG.go");
+    assert_eq!(history["historyPath"], "config.go");
     assert_eq!(
         std::fs::read_dir(host.root.join("placeholder"))
             .unwrap()

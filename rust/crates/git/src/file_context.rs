@@ -12,6 +12,8 @@ use std::path::{Component, Path, PathBuf};
 pub struct Request {
     root: String,
     path: String,
+    #[serde(default)]
+    for_history: bool,
 }
 
 #[derive(Serialize)]
@@ -21,6 +23,8 @@ pub struct Context {
     root: String,
     path: String,
     ownership: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    history_path: Option<String>,
 }
 
 /// Resolve the parent, keeping a missing suffix for deleted files. The final
@@ -107,6 +111,17 @@ pub fn resolve(request: Request) -> Result<Option<Context>, CoreError> {
     let Some(root) = super::discover_containing_repository(existing)? else {
         return Ok(None);
     };
+    if request.for_history {
+        let selected = super::validate_root(&request.root)?;
+        let selected =
+            super::canonicalize_simplified(Path::new(&selected)).map_err(super::git_path_error)?;
+        if root != selected {
+            return Err(CoreError::new(
+                ErrorCode::InvalidRequest,
+                "File history requires the owning Git repository root",
+            ));
+        }
+    }
     let relative = resolved.strip_prefix(&root).map_err(|_| {
         CoreError::new(
             ErrorCode::InvalidRequest,
@@ -130,11 +145,63 @@ pub fn resolve(request: Request) -> Result<Option<Context>, CoreError> {
         )
     })?;
     let root = slash_separated(root, Platform::HOST).into_owned();
+    let history_path = request
+        .for_history
+        .then(|| indexed_history_path(&root, &relative))
+        .transpose()?;
     Ok(Some(Context {
         root,
         path: relative,
         ownership: "git",
+        history_path,
     }))
+}
+
+// Git supplies case-insensitive candidates. The NUL fields retain each spelling,
+// and a pathspec that also names a directory must not select files below it.
+fn indexed_history_path(root: &str, path: &str) -> Result<String, CoreError> {
+    let arguments = [
+        "ls-files".to_string(),
+        "--cached".to_string(),
+        "--full-name".to_string(),
+        "-z".to_string(),
+        "--".to_string(),
+        super::commits::format_literal_pathspec(path, true),
+    ];
+    let output = super::capture_git_with_options(root, &arguments, None, true)?;
+    if output.exit_code != 0 {
+        return Err(
+            CoreError::new(ErrorCode::ProcessFailed, "Could not read the Git index")
+                .with_details(output.into_command_response(&arguments).output),
+        );
+    }
+    let depth = path.bytes().filter(|&byte| byte == b'/').count();
+    let mut alternative = None;
+    let mut ambiguous = false;
+    for field in output.stdout.split_inclusive(|&byte| byte == 0) {
+        let Some(candidate) = field.strip_suffix(b"\0") else {
+            continue;
+        };
+        if candidate == path.as_bytes() {
+            return Ok(path.to_owned());
+        }
+        if candidate.is_empty() || candidate.iter().filter(|&&byte| byte == b'/').count() != depth {
+            continue;
+        }
+        match alternative {
+            None => alternative = Some(candidate),
+            Some(previous) if previous != candidate => ambiguous = true,
+            Some(_) => {}
+        }
+    }
+    if !ambiguous {
+        if let Some(alternative) = alternative.and_then(super::parse::trusted_commit_path) {
+            if super::commits::git_bool_config(root, "core.ignorecase")? {
+                return Ok(alternative.to_owned());
+            }
+        }
+    }
+    Ok(path.to_owned())
 }
 
 #[cfg(test)]
@@ -177,6 +244,7 @@ mod tests {
             resolve(Request {
                 root: root.into(),
                 path: path.into(),
+                for_history: false,
             })
             .unwrap()
         }
@@ -247,7 +315,8 @@ mod tests {
         let root = repos.root("first");
         assert!(resolve(Request {
             root,
-            path: "missing/../file".into()
+            path: "missing/../file".into(),
+            for_history: false,
         })
         .is_err());
     }

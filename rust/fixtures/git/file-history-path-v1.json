@@ -1,0 +1,73 @@
+{
+  "cases": [
+    {
+      "name": "unrecorded case-only rename",
+      "path": "CONFIG.go",
+      "ignoreCase": true,
+      "index": [
+        "config.go",
+        "CONFIG.go.bak",
+        "other/CONFIG.go",
+        "CONFIG.go/nested.txt"
+      ],
+      "historyPath": "config.go"
+    },
+    {
+      "name": "staged case-only rename",
+      "path": "CONFIG.go",
+      "ignoreCase": true,
+      "index": [
+        "CONFIG.go"
+      ],
+      "historyPath": "CONFIG.go"
+    },
+    {
+      "name": "exact identity wins",
+      "path": "CONFIG.go",
+      "ignoreCase": true,
+      "index": [
+        "CONFIG.go",
+        "config.go"
+      ],
+      "historyPath": "CONFIG.go"
+    },
+    {
+      "name": "two alternate identities",
+      "path": "Config.go",
+      "ignoreCase": true,
+      "index": [
+        "CONFIG.go",
+        "config.go"
+      ],
+      "historyPath": "Config.go"
+    },
+    {
+      "name": "case sensitive checkout",
+      "path": "CONFIG.go",
+      "ignoreCase": false,
+      "index": [
+        "config.go"
+      ],
+      "historyPath": "CONFIG.go"
+    },
+    {
+      "name": "directory is not a file match",
+      "path": "CONFIG.go",
+      "ignoreCase": true,
+      "index": [
+        "config.go/nested.txt"
+      ],
+      "historyPath": "CONFIG.go"
+    },
+    {
+      "name": "literal wildcard and punctuation",
+      "path": "CASE[1].go",
+      "ignoreCase": true,
+      "index": [
+        "case[1].go",
+        "case1.go"
+      ],
+      "historyPath": "case[1].go"
+    }
+  ]
+}
