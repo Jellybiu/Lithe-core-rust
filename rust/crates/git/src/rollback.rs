@@ -5,9 +5,12 @@ use super::{
     LS_FILES_PATHSPEC_BUDGET,
 };
 use lithe_protocol::{CoreError, ErrorCode};
+use lithe_workspace::fs;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashSet};
+use std::io::ErrorKind;
+use std::path::Path;
 
 const MAX_CHANGES: usize = 10_000;
 
@@ -67,6 +70,74 @@ fn invalid() -> CoreError {
 /// Reports that the confirmed rollback no longer matches the repository.
 pub(crate) fn stale_selection() -> CoreError {
     CoreError::new(ErrorCode::InvalidRequest, "GIT_ROLLBACK_STALE_SELECTION")
+}
+
+/// Verifies a staged rename's original worktree slot. Git can omit an
+/// occupant from a literal status query, or report only its descendants.
+/// Returns the staged destination if it occupies the original slot itself.
+pub(super) fn verify_original_slot(
+    root: &str,
+    original: &str,
+    staged_destination: impl FnOnce() -> Result<Option<String>, CoreError>,
+) -> Result<Option<String>, CoreError> {
+    let source = Path::new(root).join(original);
+    let source_type = match fs::symlink_metadata(&source) {
+        Ok(entry) => entry.file_type(),
+        // log-exempt: Expected absence: moving a tracked file normally vacates its old path.
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) if err.kind() == ErrorKind::NotADirectory => return Err(stale_selection()),
+        Err(err) => return Err(err.into()),
+    };
+    if !source_type.is_file() && !source_type.is_symlink() {
+        return Err(stale_selection());
+    }
+    let destination = staged_destination()?.ok_or_else(stale_selection)?;
+    let target = Path::new(root).join(&destination);
+    let target_type = match fs::symlink_metadata(&target) {
+        Ok(entry) => entry.file_type(),
+        Err(err) if err.kind() == ErrorKind::NotFound => return Err(stale_selection()),
+        Err(err) => return Err(err.into()),
+    };
+    let shares_slot = if source_type.is_file() && target_type.is_file() {
+        fs::canonicalize(&source)? == fs::canonicalize(&target)?
+    } else if source_type.is_symlink() && target_type.is_symlink() {
+        same_link_name(&source, &target)?
+    } else {
+        false
+    };
+    if shares_slot {
+        Ok(Some(destination))
+    } else {
+        Err(stale_selection())
+    }
+}
+
+fn same_link_name(source: &Path, target: &Path) -> Result<bool, CoreError> {
+    let (Some(source_parent), Some(target_parent), Some(source_name), Some(target_name)) = (
+        source.parent(),
+        target.parent(),
+        source.file_name(),
+        target.file_name(),
+    ) else {
+        return Ok(false);
+    };
+    if !source_name.eq_ignore_ascii_case(target_name)
+        || fs::canonicalize(source_parent)? != fs::canonicalize(target_parent)?
+    {
+        return Ok(false);
+    }
+    // Both lookups found links. Verify a single matching directory entry
+    // because resolving either link could identify an unrelated shared target.
+    let mut matched = false;
+    for entry in fs::read_dir(target_parent)? {
+        if entry?.file_name().eq_ignore_ascii_case(target_name) {
+            if matched {
+                return Ok(false);
+            }
+            matched = true;
+        }
+    }
+    Ok(matched)
 }
 
 fn safe_path(path: &str) -> bool {
@@ -266,6 +337,15 @@ pub fn rollback_prepare_command(payload: Value) -> Result<Value, CoreError> {
                 ))
             {
                 return Err(stale_selection());
+            }
+            if let Some(source) = change
+                .original_path
+                .as_deref()
+                .filter(|_| change.status.starts_with('R'))
+            {
+                drop(verify_original_slot(&root, source, || {
+                    Ok(Some(change.path.clone()))
+                })?);
             }
             verified.push(change);
         } else if change.path.ends_with('/') {
@@ -532,6 +612,75 @@ mod tests {
             fs::read(repo.root.join("sources/sibling.txt")).unwrap(),
             b"keep the ignored sibling\n"
         );
+    }
+
+    fn check_occupied_directory(ignored: bool) {
+        let _deadline = lithe_protocol::cancellation::Scope::begin(None, Some(15_000));
+        let repo = RenameRepository::new("RM", SOURCE);
+        let prepared = repo.prepare("RM").unwrap();
+        let child = format!("{SOURCE}/subdir/keep.txt");
+        fs::create_dir_all(repo.root.join(SOURCE).join("subdir")).unwrap();
+        fs::write(repo.root.join(&child), RECREATED_TEXT).unwrap();
+        if ignored {
+            fs::write(repo.root.join(".git/info/exclude"), format!("/{SOURCE}/\n")).unwrap();
+        }
+        let status_before = repo.porcelain(true);
+        assert!(status_before.contains(&format!("{} {child}\n", if ignored { "!!" } else { "??" })));
+        let index_file = repo.root.join(".git/index");
+        let index_before = fs::read(&index_file).unwrap();
+        let prepare_result = repo.prepare("RM");
+        assert_eq!(fs::read(&index_file).unwrap(), index_before);
+        assert_eq!(fs::read(repo.root.join(&child)).unwrap(), RECREATED_TEXT);
+
+        let write = repo.execute(&prepared["steps"][0]).unwrap();
+        let child_after = fs::read(repo.root.join(child));
+        assert!(
+            prepare_result.is_err() && write.operation_error.is_some(),
+            "replacement directory must block both phases; prepare: {prepare_result:?}, Git: {:?}, child: {child_after:?}, index: {}",
+            write.invocations,
+            repo.index(),
+        );
+        assert_stale(&prepare_result.unwrap_err());
+        assert_stale(write.operation_error.as_ref().unwrap());
+        assert_eq!(
+            write
+                .invocations
+                .iter()
+                .map(|call| call.arguments[0].as_str())
+                .collect::<Vec<_>>(),
+            ["status"],
+        );
+        assert_eq!(fs::read(index_file).unwrap(), index_before);
+        assert_eq!(child_after.unwrap(), RECREATED_TEXT);
+        assert_eq!(fs::read(repo.root.join(DESTINATION)).unwrap(), EDITED_TEXT);
+        assert_eq!(repo.porcelain(true), status_before);
+    }
+
+    #[test]
+    fn rollback_refuses_an_untracked_child_under_the_rename_source() {
+        check_occupied_directory(false);
+    }
+
+    #[test]
+    fn rollback_refuses_an_ignored_child_under_the_rename_source() {
+        check_occupied_directory(true);
+    }
+
+    #[test]
+    fn rollback_can_restore_a_source_next_to_a_similarly_named_directory() {
+        let _deadline = lithe_protocol::cancellation::Scope::begin(None, Some(15_000));
+        let repo = RenameRepository::new("R ", SOURCE);
+        let neighbor = format!("{SOURCE}-extra");
+        fs::create_dir(repo.root.join(&neighbor)).unwrap();
+        let contents = repo.root.join(&neighbor).join("keep.txt");
+        fs::write(&contents, RECREATED_TEXT).unwrap();
+        let plan = repo.prepare("R ").unwrap();
+        let write = repo.execute(&plan["steps"][0]).unwrap();
+        assert_eq!(write.exit_code, 0, "{}", write.output);
+        assert!(write.operation_error.is_none());
+        assert_eq!(fs::read(&contents).unwrap(), RECREATED_TEXT);
+        assert_eq!(fs::read(repo.root.join(SOURCE)).unwrap(), HEAD_TEXT);
+        assert_eq!(repo.porcelain(false), format!("?? {neighbor}/keep.txt\n"));
     }
 
     #[test]

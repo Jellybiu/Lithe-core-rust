@@ -19,8 +19,10 @@ lithe-platform = { path = "../platform" }
 serde_json = "1.0"
 
 [dev-dependencies]
+lithe-git = { path = "../git" }
 lithe-lsp-transport = { path = "../lsp-transport" }
 lithe-mcp-probe = { path = "../mcp-probe" }
+lithe-protocol = { path = "../protocol" }
 
 [target.'cfg(unix)'.dev-dependencies]
 libc = "0.2"

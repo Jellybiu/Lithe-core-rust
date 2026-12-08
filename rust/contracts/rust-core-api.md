@@ -1679,9 +1679,11 @@ batched, including their rename sources. Unsafe, overlapping or ambiguous
 identities are rejected. `git.rollbackPrepare` also accepts `root` and checks
 selected identities using bounded literal-path Git status queries. It returns
 `invalid_request` with message `GIT_ROLLBACK_STALE_SELECTION` if a selected
-identity changed or a staged rename's original path is also reported as an
-untracked (`??`) or ignored (`!!`) worktree entry. Ignored file-level records cover
-paths excluded by a rule on their parent directory.
+identity changed or a staged rename's original path is occupied. This includes
+replacement directories with untracked or ignored children and different
+spellings that address the original path on the worktree filesystem. A
+case-only rename is allowed when both paths resolve to its staged destination
+entry.
 Untracked directories are expanded to the untracked files observed at prepare
 time; a file created later is not included in the resulting deletion steps.
 The 10,000-entry limit applies to the input selection, not the number of files
@@ -1733,11 +1735,11 @@ same status and races after the last check are not an atomic snapshot guarantee.
 The four history actions require the reviewed `expectedState` described below.
 `renameSources` is a nonempty subset of `paths` accepted only with `discardAll`.
 Omission keeps the existing discard behavior. When supplied, the writer checks
-these exact paths under the repository write lease, across the scoped status
-batches, before the first `restore` or `clean`. A reported untracked or ignored
-source aborts the step with `operationError.code: invalid_request` and message
-`GIT_ROLLBACK_STALE_SELECTION`. The read-only Git invocations remain in the
-response.
+staged rename source occupancy under the repository write lease before any Git
+mutation. A conflicting entry aborts with `operationError.code: invalid_request`
+and message `GIT_ROLLBACK_STALE_SELECTION`, preserving read-only Git invocations
+in the response. A verified case-only alias is moved back before restoring the
+original file from HEAD.
 
 `pull` optionally accepts `expectedBranch` as a complete local `refs/heads/*`
 identity for a background update whose host has already fetched. Core pins that

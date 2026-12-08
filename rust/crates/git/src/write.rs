@@ -2,6 +2,7 @@
 //! mutations routed through one request.
 
 use super::*;
+use std::collections::{BTreeSet, HashMap};
 
 // Shared by ordinary staging and reviewed commit selection under its existing lease.
 pub(crate) fn stage_paths(root: &str, paths: &[String]) -> Result<GitCommandResponse, CoreError> {
@@ -108,7 +109,7 @@ fn write_with_trace(request: GitWriteRequest) -> Result<GitCommandResponse, Core
         }
         sources.iter().map(String::as_str).collect()
     } else {
-        HashSet::new()
+        BTreeSet::new()
     };
     let root = validate_root(&request.root)?;
     // Every typed writer shares the same repository lease, including linked
@@ -628,12 +629,13 @@ fn discard_paths(
     root: &str,
     paths: &[String],
     include_staged: bool,
-    rename_sources: &HashSet<&str>,
+    rename_sources: &BTreeSet<&str>,
 ) -> Result<GitCommandResponse, CoreError> {
     let mut tracked = Vec::new();
     let mut untracked = Vec::new();
     let mut tracked_paths = HashSet::new();
     let mut untracked_paths = HashSet::new();
+    let mut staged_moves = HashMap::new();
     let literal_paths = [("GIT_LITERAL_PATHSPECS".to_string(), "1".to_string())];
     let mut final_response = successful_git_result();
     // Rollback is often called once per selected file. Never enumerate unrelated
@@ -673,13 +675,41 @@ fn discard_paths(
                     untracked_paths.insert(change.path);
                 }
                 _ => {
+                    if let Some(original) = change.original_path.filter(|path| {
+                        change.status.starts_with('R') && rename_sources.contains(path.as_str())
+                    }) {
+                        staged_moves.insert(original, change.path.clone());
+                    }
                     tracked_paths.insert(change.path);
                 }
             }
         }
         final_response = status;
     }
+
+    let mut case_moves = Vec::new();
+    if !rename_sources.is_empty() {
+        let selected: HashSet<_> = paths.iter().map(String::as_str).collect();
+        for &original in rename_sources {
+            if let Some(destination) = rollback::verify_original_slot(root, original, || {
+                let staged = match staged_moves.remove(original) {
+                    Some(destination) => Some(destination),
+                    None => find_staged_case_destination(root, original)?,
+                };
+                Ok(staged.filter(|path| selected.contains(path.as_str())))
+            })? {
+                case_moves.push((original, destination));
+            }
+        }
+    }
+    let moved: HashSet<_> = case_moves
+        .iter()
+        .map(|(_, destination)| destination.as_str())
+        .collect();
     for path in paths {
+        if moved.contains(path.as_str()) {
+            continue;
+        }
         // A summarized untracked directory (`dir/`) is reported file by file.
         // A staged deletion can coexist with an untracked disk copy at the
         // same path. Restore rather than cleaning that retained copy.
@@ -693,6 +723,29 @@ fn discard_paths(
             untracked.push(path.clone());
         } else {
             tracked.push(path.clone());
+        }
+    }
+
+    for (original, destination) in &case_moves {
+        // With two spellings for one entry, a combined restore can remove
+        // the destination after writing the original. Move it back first.
+        // Reconfirm the alias immediately before allowing a forced Git move,
+        // which Git may require even if the volume aliases the two spellings.
+        if rollback::verify_original_slot(root, original, || Ok(Some(destination.clone())))?
+            .is_none()
+        {
+            return Err(rollback::stale_selection());
+        }
+        let arguments = vec![
+            "mv".into(),
+            "--force".into(),
+            "--".into(),
+            destination.clone(),
+            original.to_string(),
+        ];
+        let response = execute_git_with_environment(root, &arguments, None, false, &literal_paths)?;
+        if response.exit_code != 0 {
+            return Ok(response);
         }
     }
 
@@ -740,4 +793,31 @@ fn discard_paths(
         final_response = cleaned;
     }
     Ok(final_response)
+}
+
+fn find_staged_case_destination(root: &str, original: &str) -> Result<Option<String>, CoreError> {
+    // When the two names land in different batches, Git sees independent
+    // delete/add records. Recheck just these case variants as one selection.
+    let args = [
+        "status".into(),
+        "--porcelain=v2".into(),
+        "-z".into(),
+        "--untracked-files=no".into(),
+        "--".into(),
+        format!(":(icase,literal){original}"),
+    ];
+    let environment = [("GIT_LITERAL_PATHSPECS".to_owned(), "0".to_owned())];
+    let status = execute_git_with_environment(root, &args, None, true, &environment)?;
+    if status.exit_code != 0 {
+        return Err(CoreError::new(
+            ErrorCode::ProcessFailed,
+            "Could not verify staged rename destination",
+        ));
+    }
+    Ok(parse_status(status.stdout.as_bytes(), true)
+        .into_iter()
+        .find(|change| {
+            change.status.starts_with('R') && change.original_path.as_deref() == Some(original)
+        })
+        .map(|change| change.path))
 }

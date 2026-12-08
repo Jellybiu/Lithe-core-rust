@@ -11,6 +11,7 @@ mod mcp;
 mod paths;
 mod permissions;
 mod process_tree;
+mod rename_rollback;
 mod scoped_read;
 mod socket;
 mod support;
