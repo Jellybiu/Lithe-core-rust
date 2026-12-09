@@ -3,7 +3,7 @@
 
 use crate::support::TempDir;
 use lithe_platform::entries::{
-    create_symlink, directory_id, rename_no_replace, same_symlink_entry,
+    create_symlink, directory_id, rename_no_replace, same_named_entry,
 };
 use std::fs;
 use std::io::ErrorKind;
@@ -113,16 +113,16 @@ fn symlink_entry_identity_survives_a_missing_target() {
     }
     create_symlink(target, &right).unwrap();
 
-    assert!(same_symlink_entry(&left, &left).unwrap());
-    assert!(!same_symlink_entry(&left, &right).unwrap());
+    assert!(same_named_entry(&left, &left).unwrap());
+    assert!(!same_named_entry(&left, &right).unwrap());
     match fs::symlink_metadata(&alias) {
-        Ok(_) => assert!(same_symlink_entry(&left, &alias).unwrap()),
+        Ok(_) => assert!(same_named_entry(&left, &alias).unwrap()),
         Err(error) => assert_eq!(error.kind(), ErrorKind::NotFound),
     }
 
     fs::write(temp.path().join(target), b"content").unwrap();
-    assert!(same_symlink_entry(&left, &left).unwrap());
-    assert!(!same_symlink_entry(&left, &right).unwrap());
+    assert!(same_named_entry(&left, &left).unwrap());
+    assert!(!same_named_entry(&left, &right).unwrap());
 }
 
 #[cfg(unix)]
@@ -140,7 +140,7 @@ fn two_hard_link_names_are_distinct_symlink_entries() {
     assert!(left_meta.is_symlink() && right_meta.is_symlink());
     assert_eq!(left_meta.ino(), right_meta.ino());
     assert_eq!(left_meta.nlink(), 2);
-    assert!(!same_symlink_entry(&left, &right).unwrap());
+    assert!(!same_named_entry(&left, &right).unwrap());
 }
 
 #[test]

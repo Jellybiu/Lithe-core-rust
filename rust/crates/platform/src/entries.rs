@@ -155,42 +155,46 @@ fn windows_link_target(target: &Path) -> PathBuf {
     }
 }
 
-/// Compares the identity of the symlink entries themselves.
+/// Compares the identity of two symlink or regular file entries themselves.
+/// Both must be the same kind; a case-only alias of one name matches, while
+/// two hard-link names never do.
 #[cfg(unix)]
-pub fn same_symlink_entry(left: &Path, right: &Path) -> io::Result<bool> {
+pub fn same_named_entry(left: &Path, right: &Path) -> io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
 
     let left = std::fs::symlink_metadata(left)?;
     let right = std::fs::symlink_metadata(right)?;
+    let same_kind = (left.is_symlink() && right.is_symlink())
+        || (left.is_file() && right.is_file());
     // Matching object IDs only identify a single name when both observations
     // also establish that there is exactly one hard link.
-    Ok(left.is_symlink()
-        && right.is_symlink()
+    Ok(same_kind
         && left.nlink() == 1
         && right.nlink() == 1
         && left.ino() != 0
         && (left.dev(), left.ino()) == (right.dev(), right.ino()))
 }
 
-/// Compares the two named reparse points while both handles are open.
-/// An available file ID and a single hard link are required.
+/// Compares two named reparse points or regular files while both handles are
+/// open. An available file ID and a single hard link are required.
 #[cfg(windows)]
-pub fn same_symlink_entry(left: &Path, right: &Path) -> io::Result<bool> {
+pub fn same_named_entry(left: &Path, right: &Path) -> io::Result<bool> {
     let left = open_named_entry(left)?;
     let right = open_named_entry(right)?;
-    let identity = single_symlink_file_id(&left)?;
-    Ok(identity.is_some() && identity == single_symlink_file_id(&right)?)
+    let identity = single_entry_file_id(&left)?;
+    Ok(identity.is_some() && identity == single_entry_file_id(&right)?)
 }
 
 #[cfg(windows)]
-fn single_symlink_file_id(file: &std::fs::File) -> io::Result<Option<(u64, [u8; 16])>> {
+fn single_entry_file_id(file: &std::fs::File) -> io::Result<Option<(bool, u64, [u8; 16])>> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         FileIdInfo, FileStandardInfo, GetFileInformationByHandleEx, FILE_ID_INFO,
         FILE_STANDARD_INFO,
     };
 
-    if !file.metadata()?.is_symlink() {
+    let metadata = file.metadata()?;
+    if !metadata.is_symlink() && !metadata.is_file() {
         return Ok(None);
     }
     let handle = file.as_raw_handle();
@@ -225,7 +229,7 @@ fn single_symlink_file_id(file: &std::fs::File) -> io::Result<Option<(u64, [u8; 
         return Err(io::Error::last_os_error());
     }
     let id = identity.FileId.Identifier;
-    Ok((id != [0; 16]).then_some((identity.VolumeSerialNumber, id)))
+    Ok((id != [0; 16]).then_some((metadata.is_symlink(), identity.VolumeSerialNumber, id)))
 }
 
 #[cfg(windows)]

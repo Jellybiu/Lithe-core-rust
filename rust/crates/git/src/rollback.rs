@@ -100,14 +100,20 @@ pub(super) fn verify_original_slot(
         Err(err) if err.kind() == ErrorKind::NotFound => return Err(stale_selection()),
         Err(err) => return Err(err.into()),
     };
-    let shares_slot = if source_type.is_file() && target_type.is_file() {
-        fs::canonicalize(&source)? == fs::canonicalize(&target)?
-    } else if source_type.is_symlink() && target_type.is_symlink() {
-        fs::same_symlink_entry(&source, &target)?
-    } else {
-        false
-    };
+    // Compare entry identity rather than canonical spellings: on a casefolded
+    // Linux worktree `realpath` keeps each spelling, so a case-only rename
+    // would otherwise look like a different file at the original slot.
+    let shares_slot = (source_type.is_file() && target_type.is_file()
+        || source_type.is_symlink() && target_type.is_symlink())
+        && fs::same_named_entry(&source, &target)?;
     if shares_slot {
+        // Both spellings name one entry. When the folder part differs, the
+        // rename only recased a parent directory: moving the file between two
+        // spellings of one folder would not restore the folder's spelling, so
+        // refuse the selection before any move instead of reporting success.
+        if Path::new(original).parent() != Path::new(&destination).parent() {
+            return Err(invalid());
+        }
         Ok(Some(destination))
     } else {
         Err(stale_selection())
