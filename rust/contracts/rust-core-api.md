@@ -883,6 +883,7 @@ or removing a command fails until the table changes in the same commit.
 | `git.resolveFileContext` | Resolve a file to its owning Git checkout and relative path |
 | `git.workspaceStatusMerge` | Plan publication of fresh, retained, and unavailable repository snapshots |
 | `git.write` | Validate and execute shared Git mutations such as stage, commit, branch, checkout, remote sync, clone, and stash |
+| `git.localExcludePlan` | Plan an append to Git's checkout-local exclude file without file I/O |
 | `git.rollbackPlan` | Plan whole-file rollback from explicit Git status identities without reading or changing a repository |
 | `git.rollbackPrepare` | Recheck selected identities against the repository and return rollback steps |
 | `git.prepareCommitSelection` | Prepare and verify the real indexes for explicitly selected changes |
@@ -1713,6 +1714,25 @@ subsequent workspace commit review. On cancellation or failure earlier writes
 may already have succeeded, so hosts must refresh affected repositories. Git
 clients outside Lithe do not share the lease; content changes that preserve the
 same status and races after the last check are not an atomic snapshot guarantee.
+
+### Local Git exclude plan
+
+`git.localExcludePlan` takes a UTF-8 repository-relative Git `path` and optional
+`existingBase64` (the standard padded Base64 encoding of the raw `info/exclude`
+bytes, empty by default). Paths use Git's `/` separators regardless of the
+client operating system, and a final `/` marks a directory. Invalid paths or
+Base64 return `invalid_request`.
+
+The response is `{ "addition": "..." }`. The text is empty when an exact
+generated rule or its equivalent former desktop spelling is already present,
+including LF and CRLF lines. Otherwise it contains a root-anchored literal rule
+ending in LF, preceded by LF if the current file has an unterminated line.
+Existing bytes, including comments and unrelated ignore rules, stay as they
+are. The caller resolves the Git metadata location and owns reading, appending,
+and any file-version check. The command performs no file I/O.
+See the [shared fixture](../fixtures/git/local-exclude-plan-v1.json).
+
+### Typed Git mutations
 
 `git.write` accepts a typed mutation request. Its required `operation` values are
 `stage`, `unstage`, `discard`, `discardAll`, `stageAll`, `commit`, `ignore`, `exclude`, `cherryPick`, `revert`,

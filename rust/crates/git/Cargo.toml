@@ -11,6 +11,7 @@ description = "Git inspection, mutation and history for Lithe Core, behind the s
 test-support = []
 
 [dependencies]
+base64 = "0.22"
 lithe-ai = { path = "../ai" }
 lithe-core-rules = { path = "../core-rules" }
 lithe-diagnostics = { path = "../diagnostics" }

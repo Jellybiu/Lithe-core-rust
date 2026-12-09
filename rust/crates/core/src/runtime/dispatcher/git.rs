@@ -493,6 +493,9 @@ pub(super) fn dispatch(command: GitCommand, id: Option<String>, payload: Value) 
         }
         GitCommand::ParsePatch => plugin_response(id, payload, lithe_git::parse_patch_command),
         GitCommand::HistoryQuery => plugin_response(id, payload, lithe_git::history_query_command),
+        GitCommand::LocalExcludePlan => {
+            plugin_response(id, payload, lithe_git::local_exclude_plan_command)
+        }
         GitCommand::RollbackPlan => plugin_response(id, payload, lithe_git::rollback_plan_command),
         GitCommand::Write => {
             match serde_json::from_value::<GitWriteRequest>(payload)

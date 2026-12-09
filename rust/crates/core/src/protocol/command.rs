@@ -1131,6 +1131,8 @@ pub enum GitCommand {
     WorkspaceStatusMerge,
     /// Performs one supported Git mutation (`git.write`).
     Write,
+    /// Plans a checkout-local ignore rule without file I/O (git.localExcludePlan).
+    LocalExcludePlan,
     /// Plans whole-file rollback from Git change identities (`git.rollbackPlan`).
     RollbackPlan,
     /// Rechecks Git identities and plans rollback (`git.rollbackPrepare`).
@@ -2061,6 +2063,7 @@ impl CoreCommand {
             "git.resolveFileContext" => Some(Self::Git(GitCommand::ResolveFileContext)),
             "git.workspaceStatusMerge" => Some(Self::Git(GitCommand::WorkspaceStatusMerge)),
             "git.write" => Some(Self::Git(GitCommand::Write)),
+            "git.localExcludePlan" => Some(Self::Git(GitCommand::LocalExcludePlan)),
             "git.rollbackPlan" => Some(Self::Git(GitCommand::RollbackPlan)),
             "git.rollbackPrepare" => Some(Self::Git(GitCommand::RollbackPrepare)),
             "git.prepareCommitSelection" => Some(Self::Git(GitCommand::PrepareCommitSelection)),
