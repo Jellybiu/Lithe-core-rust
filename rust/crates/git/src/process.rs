@@ -21,12 +21,16 @@ pub(crate) enum GitRepositoryScope {
     RepositoryRoot,
 }
 
+type IndexStdout<'a> = &'a mut dyn FnMut(&[u8]);
+
 #[derive(Default)]
 pub(super) struct CaptureOptions<'a> {
     pub(super) disable_optional_locks: bool,
     pub(super) environment: &'a [(String, String)],
     pub(super) visible: bool,
     pub(super) repository_scope: Option<&'a mut GitRepositoryScope>,
+    /// An index consumer expects an empty NUL field after successful output.
+    pub(super) index_stdout: Option<IndexStdout<'a>>,
 }
 
 fn into_utf8_lossy(bytes: Vec<u8>) -> String {
@@ -323,6 +327,32 @@ pub(crate) fn capture_git_with_repository_setup(
     Ok((attempt.output, scope))
 }
 
+/// Feeds raw NUL-delimited index paths and an empty field confirming completion.
+pub(crate) fn observe_git_index_paths(
+    root: &str,
+    arguments: &[String],
+    observe: IndexStdout<'_>,
+) -> Result<(), CoreError> {
+    let attempt = capture_git_attempt_at(
+        Path::new(root),
+        arguments,
+        None,
+        CaptureOptions {
+            disable_optional_locks: true,
+            index_stdout: Some(observe),
+            ..CaptureOptions::default()
+        },
+    )?;
+    lithe_protocol::cancellation::check()?;
+    if attempt.output.exit_code != 0 {
+        return Err(
+            CoreError::new(ErrorCode::ProcessFailed, "Could not read the Git index")
+                .with_details(into_utf8_lossy(attempt.output.stderr)),
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn capture_git_with_environment(
     root: &str,
     arguments: &[String],
@@ -512,9 +542,15 @@ fn capture_local_git_process(
     let fallback_deadline = (!lithe_protocol::cancellation::has_deadline())
         .then(|| std::time::Instant::now() + default_git_timeout(arguments));
     let mut cancellation_error = None;
-    let output = lithe_git_host::run(
+    let stdout_mode = if options.index_stdout.is_some() {
+        lithe_git_host::StdoutMode::Observe
+    } else {
+        lithe_git_host::StdoutMode::Capture
+    };
+    let output = lithe_git_host::run_with_stdout(
         &mut process,
         input.as_deref().map(str::as_bytes),
+        stdout_mode,
         || {
             cancellation_error = lithe_protocol::cancellation::check().err();
             if cancellation_error.is_none()
@@ -557,6 +593,12 @@ fn capture_local_git_process(
             }
         },
         |stream, bytes| {
+            if matches!(stream, lithe_git_host::Stream::Stdout) {
+                if let Some(observe) = &mut options.index_stdout {
+                    observe(bytes);
+                    return;
+                }
+            }
             if options.repository_scope.is_none()
                 || matches!(stream, lithe_git_host::Stream::Stdout)
             {
@@ -606,6 +648,13 @@ fn capture_local_git_process(
     }
     if let Some(error) = error {
         return Err(error);
+    }
+    if let Some(observe) = &mut options.index_stdout {
+        lithe_protocol::cancellation::check()?;
+        if exit_code == Some(0) {
+            // The native runner observed both pipe EOFs before reporting success.
+            observe(b"\0");
+        }
     }
     Ok(GitAttempt {
         output: GitProcessOutput {

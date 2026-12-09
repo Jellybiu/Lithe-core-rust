@@ -1,0 +1,160 @@
+{
+  "protocolVersion": 1,
+  "cases": [
+    {
+      "name": "anchor a literal file",
+      "request": {
+        "path": "out.log"
+      },
+      "addition": "/out.log\n"
+    },
+    {
+      "name": "escape metacharacters and a Unix backslash",
+      "request": {
+        "path": "#!/a*[1]?\\b c"
+      },
+      "addition": "/\\#\\!/a\\*\\[1\\]\\?\\\\b\\ c\n"
+    },
+    {
+      "name": "preserve a directory marker and an interior space",
+      "request": {
+        "path": "build output/"
+      },
+      "addition": "/build\\ output/\n"
+    },
+    {
+      "name": "deduplicate an LF rule",
+      "request": {
+        "path": "secret.env",
+        "existingBase64": "IyBjb21tZW50Ci9zZWNyZXQuZW52Cg=="
+      },
+      "addition": ""
+    },
+    {
+      "name": "deduplicate a CRLF rule",
+      "request": {
+        "path": "build/",
+        "existingBase64": "IyBjb21tZW50DQovYnVpbGQvDQo="
+      },
+      "addition": ""
+    },
+    {
+      "name": "recognize the former Go spelling",
+      "request": {
+        "path": "file with space.txt",
+        "existingBase64": "L2ZpbGUgd2l0aCBzcGFjZS50eHQNCg=="
+      },
+      "addition": ""
+    },
+    {
+      "name": "recognize the former marker and bracket escaping",
+      "request": {
+        "path": "!/file[1].txt",
+        "existingBase64": "L1whL2ZpbGVcWzFdLnR4dAo="
+      },
+      "addition": ""
+    },
+    {
+      "name": "preserve missing final newline in a duplicate",
+      "request": {
+        "path": "log.txt",
+        "existingBase64": "L2xvZy50eHQ="
+      },
+      "addition": ""
+    },
+    {
+      "name": "terminate an existing final line before appending",
+      "request": {
+        "path": "new.log",
+        "existingBase64": "IyBjb21tZW50"
+      },
+      "addition": "\n/new.log\n"
+    },
+    {
+      "name": "escape trailing spaces on literal filenames",
+      "request": {
+        "path": "trailing ",
+        "existingBase64": "L3RyYWlsaW5nIAo="
+      },
+      "addition": "/trailing\\ \n"
+    },
+    {
+      "name": "compare raw bytes without lossy replacement",
+      "request": {
+        "path": "�",
+        "existingBase64": "L/8K"
+      },
+      "addition": "/�\n"
+    },
+    {
+      "name": "a colon is literal in a Unix Git filename",
+      "request": {
+        "path": "tools/config:dev"
+      },
+      "addition": "/tools/config:dev\n"
+    }
+  ],
+  "invalid": [
+    {
+      "name": "empty",
+      "request": {
+        "path": ""
+      }
+    },
+    {
+      "name": "absolute",
+      "request": {
+        "path": "/absolute"
+      }
+    },
+    {
+      "name": "parent",
+      "request": {
+        "path": "../not-relative"
+      }
+    },
+    {
+      "name": "line feed",
+      "request": {
+        "path": "two\nlines"
+      }
+    },
+    {
+      "name": "carriage return",
+      "request": {
+        "path": "one\rline"
+      }
+    },
+    {
+      "name": "null",
+      "request": {
+        "path": "has\u0000nul"
+      }
+    },
+    {
+      "name": "invalid base64",
+      "request": {
+        "path": "out.log",
+        "existingBase64": "!"
+      }
+    },
+    {
+      "name": "dot path",
+      "request": {
+        "path": "."
+      }
+    },
+    {
+      "name": "empty path segment",
+      "request": {
+        "path": "output//nested.txt"
+      }
+    },
+    {
+      "name": "repeated directory marker",
+      "request": {
+        "path": "build//"
+      }
+    }
+  ]
+}

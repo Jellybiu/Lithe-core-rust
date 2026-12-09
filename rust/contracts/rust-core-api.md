@@ -488,7 +488,7 @@ or removing a command fails until the table changes in the same commit.
 | `agents.composerSuggest` | Resolve live CLI candidates or enabled agent library fallback, with deterministic fuzzy ranking, highlights and insertion text |
 | `agents.composerReconcile` | Remove deleted composer selections and deduplicate references in their original order |
 | `agents.cancel` | Mark the current turn stopping and pause the queue until a real turn-end event |
-| `agents.updateQueue` | Remove a queued input or resume the user's paused FIFO |
+| `agents.updateQueue` | Remove, move or steer the active turn with one queued input, or resume the user's paused FIFO |
 | `agents.respondQuestion` | Validate and reserve an answer or cancellation to a pending structured question |
 | `agents.respondPermission` | Answer a pending agent permission request |
 | `agents.setConfigOption` | Pick a value of a session setting the agent backend reported |
@@ -800,6 +800,7 @@ or removing a command fails until the table changes in the same commit.
 | `editor.renderDocComment` | Parse one confirmed documentation comment slice (Javadoc-HTML, Markdown-HTML, or HTML) into bounded native document IR |
 | `editor.renderHoverDoc` | Parse one hover payload (`plaintext` or Markdown with embedded HTML) into bounded native document IR |
 | `editor.preferences.resolve` | Resolve persisted editor presentation preferences |
+| `editor.folding.defaultCollapsed` | Pick the server folding ranges a newly opened document collapses by default, from range kinds and the document symbol tree |
 | `editor.fileTypeMappings.normalize` | Validate and normalize global and project file type mappings alongside built-in mappings |
 | `editor.fileTypeMappings.resolve` | Resolve the mapped language identifier for one file path across project, global, and built-in rules |
 | `editor.rainbowBrackets` | Match bounded structural bracket tokens and assign their nesting depths |
@@ -883,6 +884,7 @@ or removing a command fails until the table changes in the same commit.
 | `git.resolveFileContext` | Resolve a file to its owning Git checkout and relative path |
 | `git.workspaceStatusMerge` | Plan publication of fresh, retained, and unavailable repository snapshots |
 | `git.write` | Validate and execute shared Git mutations such as stage, commit, branch, checkout, remote sync, clone, and stash |
+| `git.localExcludePlan` | Plan an append to Git's checkout-local exclude file without file I/O |
 | `git.rollbackPlan` | Plan whole-file rollback from explicit Git status identities without reading or changing a repository |
 | `git.rollbackPrepare` | Recheck selected identities against the repository and return rollback steps |
 | `git.prepareCommitSelection` | Prepare and verify the real indexes for explicitly selected changes |
@@ -1363,7 +1365,15 @@ Errors are not treated as a reason to use the active repository. The command is
 read-only, observes the remote workspace IO boundary, and does not cache ownership.
 Windows `remote://` and `wsl://` URI adapters retain their existing host routing.
 
-`git.commitFiles` accepts `{ root, commit }` and returns
+With `forHistory: true`, the resolved checkout must be the selected repository
+root. The response includes `historyPath` alongside the original worktree path.
+An exact tracked index spelling wins. With `core.ignorecase` enabled, one
+case-insensitive spelling of the complete path can supply the identity. An
+absent or ambiguous index match keeps the validated worktree spelling.
+Directory descendants and repeated index stages do not add path identities.
+See [index identity vectors](../fixtures/git/file-history-path-v1.json).
+
+`git.commitFiles` accepts `{ root, commit, exactPath? }` and returns
 `{ files: [{ status, path, literalPath? }] }` in Git's name-status order.
 `status` is Git's full code and `path` keeps the line-oriented
 display spelling from `git -c core.quotepath=false show --pretty=format: --name-status --find-renames`,
@@ -1376,9 +1386,18 @@ the invocation has no repository subdirectory prefix and the target path can
 be decoded losslessly as UTF-8. Pass a repository root, linked worktree root,
 or bare repository to obtain the Git tree path without quoting or normalization.
 A subdirectory, missing or inconclusive setup, or non-UTF-8 path bytes leaves
-only the compatible display `path`. Use `literalPath` for exact comparisons with
-`git.resolveFileContext.path`. A display value can coincide with a different
+only the compatible display `path`. A display value can coincide with a different
 tree path.
+
+An `exactPath` request requires repository-root scope confirmed by that same
+Git invocation. It keeps records whose raw destination path matches byte for
+byte, and true rename records whose raw source matches. A copy matches by its
+destination. Each field must independently provide a valid UTF-8 repository
+path to participate in matching. Combined merge records match their one
+reported path. The row stays in Git's order and its display and literal fields
+still describe the destination, or the deleted path for a deletion. With no
+exact request, the existing display projection applies.
+See [exact commit paths](../fixtures/git/commit-files-exact-path-v1.json).
 
 The [repository scope](../fixtures/git/commit-files-literal-path-v1.json) and
 [response](../fixtures/git/commit-files-response-v1.json) fixtures record the
@@ -1720,6 +1739,25 @@ subsequent workspace commit review. On cancellation or failure earlier writes
 may already have succeeded, so hosts must refresh affected repositories. Git
 clients outside Lithe do not share the lease; content changes that preserve the
 same status and races after the last check are not an atomic snapshot guarantee.
+
+### Local Git exclude plan
+
+`git.localExcludePlan` takes a UTF-8 repository-relative Git `path` and optional
+`existingBase64` (the standard padded Base64 encoding of the raw `info/exclude`
+bytes, empty by default). Paths use Git's `/` separators regardless of the
+client operating system, and a final `/` marks a directory. Invalid paths or
+Base64 return `invalid_request`.
+
+The response is `{ "addition": "..." }`. The text is empty when an exact
+generated rule or its equivalent former desktop spelling is already present,
+including LF and CRLF lines. Otherwise it contains a root-anchored literal rule
+ending in LF, preceded by LF if the current file has an unterminated line.
+Existing bytes, including comments and unrelated ignore rules, stay as they
+are. The caller resolves the Git metadata location and owns reading, appending,
+and any file-version check. The command performs no file I/O.
+See the [shared fixture](../fixtures/git/local-exclude-plan-v1.json).
+
+### Typed Git mutations
 
 `git.write` accepts a typed mutation request. Its required `operation` values are
 `stage`, `unstage`, `discard`, `discardAll`, `stageAll`, `commit`, `ignore`, `exclude`, `cherryPick`, `revert`,
@@ -5917,7 +5955,7 @@ user to trust the workspace before an action the user started.
 
 | Command | Request | Result |
 | --- | --- | --- |
-| `build.detect` | `{ workspaceRoot, plugins: [{ manifest }], options?: { <buildSystemID>: { <optionID>: value } }, instanceOptions?: { <buildSystemID>: { <root>: { <optionID>: value } } }, instanceDefaults?: { <buildSystemID>: { <optionID>: value } }, emptySelections?: { <buildSystemID>: { <root>: [optionID] } }, ignoredPaths?: [pattern], linkedRoots?: { <buildSystemID>: [root] } }` | `detection`: `{ instances, systems: [{ pluginID, buildSystemID, displayName, markers }], rejected: [{ index, error }], shadowed: [{ pluginID, buildSystemID, by }], pluginIgnoredPaths: [{ pluginID, buildSystemID, displayName, patterns }] }`; each instance is `{ id, pluginID, buildSystemID, displayName, root, markers, modelSource, optionFingerprint, options, droppedOptions, linked }` plus `model` or `modelError` for `static` and `hostIntegration` sources; a `provider` source has neither. `systems` lists every winning enabled build system and its declared marker file names in build-system ID order, even when no instance was detected. `linked` is `true` when `root` appears in `linkedRoots[buildSystemID]`. Linked roots merge after automatic detection and bypass `outermost` pruning, the 6-level walk depth limit, and ignored path exclusions whenever the directory and at least one declared marker file exist inside the workspace; missing or non-matching linked roots are omitted without failing detection. `options` contains accepted stored values after Core scope/root merging, including explicit empty selections; `droppedOptions` names rejected stored values without rewriting the source document: a value a declared option does not accept, and a value saved for an option ID the build system no longer declares (in `options`, the root's `instanceOptions` or `instanceDefaults`), which contributes nothing to `options`, the model or the fingerprint. The scan does not enter a directory `ignoredPaths` names; omitted (or `null`), it is Core's default `[".*"]`, every directory whose name starts with a dot, and `[]` supplies no workspace rules. The shared scan policy and plugin-specific defaults still apply. `pluginIgnoredPaths` holds, in build-system ID order, one entry for every winning declaration with `detection.ignoredPaths`, even if it has no instance, and is `[]` when none has any; a shadowed declaration's rules neither apply nor appear. Each list filters only that system's candidates: a candidate is dropped when it or a directory between it and the workspace root is ignored, so under `outermost` nesting a marker below an ignored root does not become an instance; at each of those directories the workspace rules decide first, so a workspace `!pattern` brings the directory back. Manifest validation compiles these lists, so a plugin with a list Core cannot compile is reported in `rejected` under its index with `plugin.manifest.invalid` at `buildSystems[<i>].detection.ignoredPaths[<j>]` and none of its build systems is detected. See [the plugin ignore fixture](../fixtures/build/detect-plugin-ignored-paths-v1.json). Hosts display these lists separately from editable workspace patterns. Hosts pass `storage.ignoredPaths.patterns` and `storage.linkedRoots` from `build.resolveStoredOptions`. An unusable workspace `ignoredPaths` list rejects with `plugin.build.invalidIgnoredPath` (see `build.editIgnoredPaths`); invalid or oversized `linkedRoots` entries (beyond the merged 64 systems / 512 roots per system limits) reject with `plugin.build.invalidSelection`, `plugin.build.invalidRoot`, or `plugin.build.invalidOptionsDocument`. |
+| `build.detect` | `{ workspaceRoot, plugins: [{ manifest }], options?: { <buildSystemID>: { <optionID>: value } }, instanceOptions?: { <buildSystemID>: { <root>: { <optionID>: value } } }, instanceDefaults?: { <buildSystemID>: { <optionID>: value } }, emptySelections?: { <buildSystemID>: { <root>: [optionID] } }, ignoredPaths?: [pattern], linkedRoots?: { <buildSystemID>: [root] } }` | `detection`: `{ instances, systems: [{ pluginID, buildSystemID, displayName, markers }], rejected: [{ index, error }], shadowed: [{ pluginID, buildSystemID, by }], pluginIgnoredPaths: [{ pluginID, buildSystemID, displayName, patterns }], backendActivations: [{ index, pluginID, buildSystemIDs }] }`; each instance is `{ id, pluginID, buildSystemID, displayName, root, markers, modelSource, optionFingerprint, options, droppedOptions, linked }` plus `model` or `modelError` for `static` and `hostIntegration` sources; a `provider` source has neither. `systems` lists every winning enabled build system and its declared marker file names in build-system ID order, even when no instance was detected. `backendActivations` lists, in `(pluginID, index)` order, one deduplicated entry for each winning request entry that declares a `backend` with matching `onBuildSystem:<id>` and has at least one retained instance in `instances` (including linked roots), carrying its request `index` and sorted unique `buildSystemIDs`; plugins without a `backend`, without a detected instance, or shadowed by another plugin do not appear, and distinct request rows sharing a `pluginID` keep their own `index` rather than merging systems across rows. The list is `[]` when none applies. See [the backend activation fixture](../fixtures/build/detect-backend-activations-v1.json). `linked` is `true` when `root` appears in `linkedRoots[buildSystemID]`. Linked roots merge after automatic detection and bypass `outermost` pruning, the 6-level walk depth limit, and ignored path exclusions whenever the directory and at least one declared marker file exist inside the workspace; missing or non-matching linked roots are omitted without failing detection. `options` contains accepted stored values after Core scope/root merging, including explicit empty selections; `droppedOptions` names rejected stored values without rewriting the source document: a value a declared option does not accept, and a value saved for an option ID the build system no longer declares (in `options`, the root's `instanceOptions` or `instanceDefaults`), which contributes nothing to `options`, the model or the fingerprint. The scan does not enter a directory `ignoredPaths` names; omitted (or `null`), it is Core's default `[".*"]`, every directory whose name starts with a dot, and `[]` supplies no workspace rules. The shared scan policy and plugin-specific defaults still apply. `pluginIgnoredPaths` holds, in build-system ID order, one entry for every winning declaration with `detection.ignoredPaths`, even if it has no instance, and is `[]` when none has any; a shadowed declaration's rules neither apply nor appear. Each list filters only that system's candidates: a candidate is dropped when it or a directory between it and the workspace root is ignored, so under `outermost` nesting a marker below an ignored root does not become an instance; at each of those directories the workspace rules decide first, so a workspace `!pattern` brings the directory back. Manifest validation compiles these lists, so a plugin with a list Core cannot compile is reported in `rejected` under its index with `plugin.manifest.invalid` at `buildSystems[<i>].detection.ignoredPaths[<j>]` and none of its build systems is detected. See [the plugin ignore fixture](../fixtures/build/detect-plugin-ignored-paths-v1.json). Hosts display these lists separately from editable workspace patterns. Hosts pass `storage.ignoredPaths.patterns` and `storage.linkedRoots` from `build.resolveStoredOptions`. An unusable workspace `ignoredPaths` list rejects with `plugin.build.invalidIgnoredPath` (see `build.editIgnoredPaths`); invalid or oversized `linkedRoots` entries (beyond the merged 64 systems / 512 roots per system limits) reject with `plugin.build.invalidSelection`, `plugin.build.invalidRoot`, or `plugin.build.invalidOptionsDocument`. |
 | `build.localizeOptions` | `{ language?, plugins: [{ manifest, localizations? }] }`, without the standard manifest/build-system wrapper | `{ manifests, localizations }`: one manifest per plugin in request order, with the `buildOptions` part of the first accepted translation file applied to `buildSystems[].options[]` (`displayName`, `description`, choice `title`), else as sent; one report per plugin that declares a build option when `language` is set, `{ pluginID, language, candidates, maximumBytes, readRequired, applied, rejected }` as in `plugins.settings`. Hosts send it without `localizations`, read the named candidates from the installed package, send it again with them, and detect with the returned manifests. A file that does not fit is refused whole as `plugin.build.invalidLocalization` |
 | `build.projectOptions` | `{ document }`, host-read persisted v1 Build options, without a manifest | `document`: validated storage with version 1, systems and optional `ignoredPaths` and `linkedRoots`; options, instance defaults, root values, explicit empty selections, saved custom choices and normalized sorted unique `linkedRoots` are retained. Missing system fields normalize to empty maps; malformed, unsupported or oversized documents reject with `plugin.build.invalidOptionsDocument`. This pure operation never reads or writes a file and does not replace declared option resolution. |
 | `build.resolveStoredOptions` | `{ document, local: { version: 1, document, emptySelections?: { <systemID>: { <root>: [optionID] } } } }`, without a manifest | `storage: { document, local, emptySelections, ignoredPaths: { patterns, source }, linkedRoots, localLinkedRoots, teamLinkedRoots }`: checked team/local merge; local values override matching keys, unrelated systems/roots/choices stay intact. `ignoredPaths` is the list `build.detect` uses: a local list replaces the team's whole (`source: "local"`), then the team's (`"team"`), then Core's default `[".*"]` (`"default"`). `linkedRoots` is the per-system union of team and local linked roots, while `localLinkedRoots` and `teamLinkedRoots` expose each layer separately in normalized sorted form. No filesystem I/O. Local documents are machine/workspace preferences, not team files or plugin-native configuration. Their storage syntax is [build-local-options-v1.schema.json](build-local-options-v1.schema.json), with additional cross-field membership and byte limits checked by Core. |
@@ -9126,13 +9164,17 @@ addition, with no public plugin method, protocol or SDK version change.
 `renderDocComments`, `renderDocCommentsInReadOnly`,
 `indentGuides`, `rainbowIndentGuides`,
 `cursorStyle` (`line`, `block`, `underline`), `cursorBlink`, `autoSaveDelayMilliseconds`,
-`rainbowBrackets`, `rainbowVariables`, `rainbowLightColors` and
-`rainbowDarkColors`.
+`rainbowBrackets`, `rainbowVariables`, `rainbowLightColors`,
+`rainbowDarkColors`, `foldImportsByDefault`, `foldMethodsByDefault`,
+`foldNestedTypesByDefault` and `foldTypesInFunctionsByDefault`.
 It returns actual values and minimum/maximum delay. Defaults by field:
 `lineNumbers: true`, `whitespace: false`, `indentGuides: true`,
 `rainbowIndentGuides: false`, `inlayHints: true`, `cursorStyle: "line"`,
-`cursorBlink: true`, `autoSaveDelayMilliseconds: 1500`, `rainbowBrackets: false`
-and `rainbowVariables: false`. Unknown styles resolve to line and delay clamps
+`cursorBlink: true`, `autoSaveDelayMilliseconds: 1500`, `rainbowBrackets: false`,
+`rainbowVariables: false`, `foldImportsByDefault: true`,
+`foldMethodsByDefault: false`, `foldNestedTypesByDefault: false` and
+`foldTypesInFunctionsByDefault: false`. The four folding fields are the
+categories `editor.folding.defaultCollapsed` collapses when a document opens. Unknown styles resolve to line and delay clamps
 to 250–60,000 ms. Unknown stored fields are ignored so a newer client's
 preferences do not discard known choices when read by an older client.
 The result returns both choices independently and adds `rainbowIndentGuidesEffective`,
@@ -9145,6 +9187,53 @@ the default palette for that theme, independently of the other theme.
 An explicitly malformed palette records the WARN catalog fact
 `editor.preferences.palette_fallback_selected`, with only `palette: light|dark`
 and `reason: invalid_palette`; absence uses the normal default without a warning.
+
+`editor.folding.defaultCollapsed` picks the folding ranges a newly opened document
+collapses by default. The payload is `{ranges, symbols?, preferences, visibleLines?}`:
+`ranges` are the language server's or plugin's folding ranges
+(`{startLine, startUtf16Column?, endLine, kind?}` as Core's LSP client returns them, with
+zero-based lines and an optional zero-based UTF-16 start column; other fields such as
+`collapsedText` and `endUtf16Column` are ignored), `symbols` is its document symbol tree
+(`{kind, range:{start,end}, children?}` with zero-based `{line, utf16Column}` positions
+and an exclusive end; other fields are ignored) or `null`, `preferences` holds the four
+effective `fold*ByDefault` booleans from `editor.preferences.resolve` (all required, no
+other fields), and `visibleLines` lists zero-based lines that must stay visible, such as
+caret and selection-anchor lines. Unknown top-level fields are rejected. It returns
+`{folds:[{startLine, endLine}]}`: ranges copied from the request, ordered by `startLine`,
+at most one per start line (the longest when two picks share one). Only standard LSP data
+is used: the folding range `kind` and start position and the `SymbolKind` tree; no source
+text is read and no language is special-cased.
+
+- Imports: ranges whose `kind` is `imports`.
+- Methods: Method (6), Constructor (9) and Function (12) symbols.
+- Nested types: Class (5), Interface (11), Enum (10) and Struct (23) symbols whose nearest
+  type or function ancestor is a type. Other symbols, such as namespaces and fields, are
+  transparent. A top-level type is never collapsed.
+- Types in functions: the same type kinds whose nearest type or function ancestor is a
+  method or function, which covers anonymous and local classes.
+
+A symbol owns the outermost range, ignoring `comment` and `imports` ranges, that starts at
+or after the symbol's start and before its last line, and ends on its last line or the
+line before it (servers differ on whether the closing line folds). An earlier start wins;
+on a tie the range ending on the last line wins. A range that lies wholly inside one of
+the symbol's children belongs to that child, so a class whose server reported no range for
+it does not take the range of its last method. Starts compare as positions: a start column
+decides whether a range starts before or after a symbol that begins on the same line, so a
+method range that opens before an anonymous class on the method's first line stays the
+method's and is not taken by the class. A range without a start column starts at the end
+of its first line, as LSP defines an absent `startCharacter`, so it falls inside a child
+that begins on that line; plugin folding ranges carry no columns. An exclusive end at
+column zero puts the symbol's last line on the previous line. A symbol with no such range,
+or with a reversed range, is skipped without an error; its children are still classified.
+A range spanning one line is never picked. A collapsed range hides the lines after its
+first line through its last, so a range that would hide a visible line is skipped, while a
+visible first line does not prevent the fold. The host applies the result once, when a
+document first receives server or plugin folding ranges, and passes the ranges and symbols
+as reported, without filtering them. Requests are limited to 50,000 ranges, 50,000 symbols
+counted through every nesting level (only when a symbol category is enabled) and 10,000
+visible lines; larger or malformed requests return `invalid_request`. Shared vectors:
+`rust/fixtures/editor/default-folding-v1.json` (JSON dispatcher tests). This is an
+internal desktop command, with no public plugin method, protocol or SDK version change.
 
 `editor.fileTypeMappings.normalize` accepts optional `global` and `project` arrays of
 `{pattern, languageID}` entries plus optional `knownLanguageIDs`. It normalizes path
@@ -9395,8 +9484,8 @@ directories explicitly observed as missing.
 ## CLI launch and standalone documents
 
 `application.cli.planLaunch` accepts `{args: string[]}` (at most four arguments,
-32768 bytes each). It returns `{action: "welcome"|"open"|"help"|"version", path,
-detach, newWindow, handOff}`. A single path is accepted; `--` protects dash-prefixed paths. `-h` /
+32768 bytes each). It returns `{action: "welcome"|"open"|"link"|"help"|"version", path,
+detach, newWindow, handOff, link?}`. A single path is accepted; `--` protects dash-prefixed paths. `-h` /
 `--help` and `-v` / `--version` are supported. The managed launcher prepends
 `--cli`, requesting a detached GUI child. Launch markers are recognized only
 before the path and only in the order `--cli`, `--new-window`, `--`.
@@ -9407,6 +9496,21 @@ the same user data, which shows its window and opens the path there, and starts
 its own workbench only when no copy answers. The detaching launcher, help and
 version never hand off. Invalid or ambiguous arguments fail
 with `invalid_request`, before a window or plugin service is created.
+
+Without `--`, an argument whose scheme (compared without ASCII case) is `lithe:`
+or `file:` is a URL, because Windows and Linux start the program with an opened
+link as its argument and a Linux desktop entry that also handles links passes
+documents as `file://` URLs. `file://<authority><path>` decodes, as document URIs
+do, to the native path an `open` plan carries; a `file:` URL without `//`, an
+empty one, or one that decodes to NUL fails. The only `lithe:` form is
+`lithe://plugins/<plugin ID>` with an optional trailing `/`; the host is compared
+without ASCII case and the plugin ID must use the manifest alphabet. It plans
+`action: "link"` with an empty path and `link: {kind: "plugin", pluginID, href}`,
+where `href` is the canonical `lithe://plugins/<plugin ID>` the host passes to a
+detached GUI child or the running copy. The host shows that plugin's marketplace
+listing; installing it remains an explicit, confirmed action there. Other hosts,
+queries, fragments and extra path segments fail. A link hands off like `welcome`
+and `open`. After `--`, both schemes are literal paths.
 
 `application.cli.openTarget` accepts the native observation `{kind: "file"|
 "directory"}` and returns `{mode: "file"|"project", plugins: boolean, commands: string[]}`.

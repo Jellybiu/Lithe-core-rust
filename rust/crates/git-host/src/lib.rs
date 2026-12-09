@@ -37,9 +37,18 @@ pub enum Stream {
     Stderr,
 }
 
-/// Raw output remains intact for Core parsers; capture overflow is an error.
+/// Controls stdout retention while the callback observes both streams.
+#[derive(Clone, Copy)]
+pub enum StdoutMode {
+    /// Retain the output under the usual capture limit.
+    Capture,
+    /// Deliver stdout only to the callback. Stderr is still captured.
+    Observe,
+}
+
+/// Raw captured output remains intact for Core parsers; capture overflow is an error.
 pub struct Outcome {
-    /// Every byte the child wrote to standard output, up to the capture limit.
+    /// Captured stdout, or empty when stdout was only observed.
     pub stdout: Vec<u8>,
     /// Every byte the child wrote to standard error, up to the capture limit.
     pub stderr: Vec<u8>,
@@ -70,6 +79,26 @@ pub enum Failure {
 pub fn run(
     command: &mut Command,
     input: Option<&[u8]>,
+    cancelled: impl FnMut() -> bool,
+    started: impl FnMut(),
+    output: impl FnMut(Stream, &[u8]),
+) -> Outcome {
+    run_with_stdout(
+        command,
+        input,
+        StdoutMode::Capture,
+        cancelled,
+        started,
+        output,
+    )
+}
+
+/// Runs an owned child with the same cancellation and cleanup as [`run`].
+/// The caller may consume stdout incrementally without retaining it here.
+pub fn run_with_stdout(
+    command: &mut Command,
+    input: Option<&[u8]>,
+    stdout_mode: StdoutMode,
     mut cancelled: impl FnMut() -> bool,
     mut started: impl FnMut(),
     mut output: impl FnMut(Stream, &[u8]),
@@ -119,23 +148,27 @@ pub fn run(
         let reads = drain(
             &mut stdout,
             &mut stdout_eof,
-            &mut result.stdout,
+            matches!(stdout_mode, StdoutMode::Capture).then_some(&mut result.stdout),
             Stream::Stdout,
             &mut output,
         )
-        .and_then(|_| {
+        .and_then(|stdout_read| {
             drain(
                 &mut stderr,
                 &mut stderr_eof,
-                &mut result.stderr,
+                Some(&mut result.stderr),
                 Stream::Stderr,
                 &mut output,
             )
+            .map(|stderr_read| stdout_read || stderr_read)
         });
-        if let Err(error) = reads {
-            result.failure = Some(error);
-            break;
-        }
+        let made_progress = match reads {
+            Ok(made_progress) => made_progress,
+            Err(error) => {
+                result.failure = Some(error);
+                break;
+            }
+        };
         if result.status.is_none() {
             match child.child.try_wait() {
                 Ok(Some(status)) => {
@@ -156,7 +189,15 @@ pub fn run(
             result.failure = Some(Failure::Cleanup);
             break;
         }
-        std::thread::sleep(POLL_INTERVAL);
+        if !made_progress {
+            if let Err(error) = platform::wait_for_output(
+                (!stdout_eof).then_some(&stdout),
+                (!stderr_eof).then_some(&stderr),
+            ) {
+                result.failure = Some(Failure::Io(error));
+                break;
+            }
+        }
     }
     // This also cleans up helpers that inherited pipes after their parent exited.
     if !child.cleanup() {
@@ -171,33 +212,38 @@ pub fn run(
 fn drain<R: Read + platform::Pipe>(
     reader: &mut R,
     eof: &mut bool,
-    captured: &mut Vec<u8>,
+    mut captured: Option<&mut Vec<u8>>,
     stream: Stream,
     output: &mut impl FnMut(Stream, &[u8]),
-) -> Result<(), Failure> {
+) -> Result<bool, Failure> {
     if *eof {
-        return Ok(());
+        return Ok(false);
     }
     let mut buffer = [0u8; 8192];
+    let mut made_progress = false;
     // A noisy stream cannot starve the other stream or cancellation checks.
     for _ in 0..8 {
         let count = match platform::read(reader, &mut buffer) {
             Ok(0) => {
                 *eof = true;
-                return Ok(());
+                return Ok(made_progress);
             }
             Ok(count) => count,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(made_progress),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(Failure::Io(error)),
         };
-        output(stream, &buffer[..count]);
-        if captured.len() + count > MAX_CAPTURE_BYTES {
-            return Err(Failure::OutputLimit);
+        let bytes = &buffer[..count];
+        output(stream, bytes);
+        if let Some(captured) = captured.as_mut() {
+            if captured.len() + count > MAX_CAPTURE_BYTES {
+                return Err(Failure::OutputLimit);
+            }
+            captured.extend_from_slice(bytes);
         }
-        captured.extend_from_slice(&buffer[..count]);
+        made_progress = true;
     }
-    Ok(())
+    Ok(made_progress)
 }
 
 struct OwnedChild {
@@ -422,6 +468,37 @@ mod platform {
     pub fn read<R: Read + Pipe>(reader: &mut R, buffer: &mut [u8]) -> io::Result<usize> {
         reader.read(buffer)
     }
+
+    pub fn wait_for_output(
+        stdout: Option<&impl Pipe>,
+        stderr: Option<&impl Pipe>,
+    ) -> io::Result<()> {
+        fn descriptor(pipe: Option<&impl Pipe>) -> libc::pollfd {
+            libc::pollfd {
+                fd: pipe.map_or(-1, AsRawFd::as_raw_fd),
+                events: libc::POLLIN,
+                revents: 0,
+            }
+        }
+        let mut pipes = [descriptor(stdout), descriptor(stderr)];
+        // A pipe can fill between reads. Wake as soon as it has data, keeping
+        // the usual polling interval as an upper bound on cancellation delay.
+        // SAFETY: the two descriptors and the poll array stay valid for the call.
+        let ready = unsafe {
+            libc::poll(
+                pipes.as_mut_ptr(),
+                pipes.len() as libc::nfds_t,
+                POLL_INTERVAL.as_millis() as libc::c_int,
+            )
+        };
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
     pub struct Group(i32);
     impl Group {
         /// A process that starts its own session leaves the group on its own,
@@ -487,6 +564,14 @@ mod platform {
         command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
     }
     pub fn nonblocking(_: &impl Pipe) -> io::Result<()> {
+        Ok(())
+    }
+    pub fn wait_for_output(
+        _stdout: Option<&impl Pipe>,
+        _stderr: Option<&impl Pipe>,
+    ) -> io::Result<()> {
+        // Anonymous Windows pipes are probed by the caller on each iteration.
+        std::thread::sleep(POLL_INTERVAL);
         Ok(())
     }
     pub fn read<R: Read + Pipe>(reader: &mut R, buffer: &mut [u8]) -> io::Result<usize> {

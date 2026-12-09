@@ -68,17 +68,21 @@ impl HostFixture {
     }
 
     fn request_at(&self, remote_root: &std::path::Path, command: &str, payload: Value) -> Value {
-        let response: Value = serde_json::from_str(&crate::execute_json(&json!({
-            "id": test_support::unique_id(), "command": command, "timeoutMilliseconds": 30_000,
-            "remoteWorkspace": {"sessionId": self.id, "localRoot": self.root.join("placeholder"), "remoteRoot": remote_root},
-            "payload": payload,
-        }).to_string())).unwrap();
+        let response = self.reply_at(remote_root, command, payload);
         assert_eq!(response["ok"], true, "{command}: {response}");
         assert!(
             response["data"]["operationError"].is_null(),
             "{command}: {response}"
         );
         response["data"].clone()
+    }
+
+    fn reply_at(&self, remote_root: &std::path::Path, command: &str, payload: Value) -> Value {
+        serde_json::from_str(&crate::execute_json(&json!({
+            "id": test_support::unique_id(), "command": command, "timeoutMilliseconds": 30_000,
+            "remoteWorkspace": {"sessionId": self.id, "localRoot": self.root.join("placeholder"), "remoteRoot": remote_root},
+            "payload": payload,
+        }).to_string())).unwrap()
     }
 
     fn git(&self, args: &[&str]) -> Value {
@@ -651,12 +655,53 @@ fn remote_file_context_uses_host_repository_and_preserves_placeholder_identity()
     assert_eq!(context["root"], json!(host.root.join("placeholder/nested")));
     assert_eq!(context["path"], "missing/file.txt");
     assert_eq!(context["ownership"], "git");
+    std::fs::write(host.root.join("host/config.go"), "fixture").unwrap();
+    host.git(&["config", "core.ignorecase", "true"]);
+    host.git(&["add", "--", "config.go"]);
+    let history = host.call(
+        "git.resolveFileContext",
+        json!({"path": "CONFIG.go", "forHistory": true}),
+    );
+    assert_eq!(history["root"], json!(host.root.join("placeholder")));
+    assert_eq!(history["path"], "CONFIG.go");
+    assert_eq!(history["historyPath"], "config.go");
     assert_eq!(
         std::fs::read_dir(host.root.join("placeholder"))
             .unwrap()
             .count(),
         0
     );
+}
+
+#[test]
+fn remote_file_context_history_reads_the_match_after_the_capture_limit() {
+    let host = HostFixture::new();
+    let root = host.root.join("host");
+    super::git_commit_files::git(&root, &["init", "-q"], None);
+    let expected = super::git_file_context::large_history_index(&root);
+    let history = host.call(
+        "git.resolveFileContext",
+        json!({"path": "ÉCOLE.go", "forHistory": true}),
+    );
+    let placeholder = host.root.join("placeholder");
+    assert_eq!(history["root"], json!(placeholder));
+    assert_eq!(history["path"], "ÉCOLE.go");
+    assert_eq!(history["historyPath"], expected);
+    assert_eq!(std::fs::read_dir(placeholder).unwrap().count(), 0);
+}
+
+#[test]
+fn remote_file_context_history_preserves_the_ordinary_git_capture_limit() {
+    let host = HostFixture::new();
+    let root = host.root.join("host");
+    super::git_commit_files::git(&root, &["init", "-q"], None);
+    super::git_file_context::large_history_index(&root);
+    let response = host.reply_at(
+        &root,
+        "git.command",
+        json!({"root": host.root.join("placeholder"), "arguments": ["ls-files", "-z"]}),
+    );
+    super::git_file_context::assert_index_capture_limit(&response);
 }
 
 #[test]
