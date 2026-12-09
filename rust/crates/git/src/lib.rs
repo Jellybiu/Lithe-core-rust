@@ -107,6 +107,7 @@ pub use history::{
 };
 pub use history_query::query_command as history_query_command;
 pub use history_window::command as history_window_command;
+pub use ignore::local_exclude_plan_command;
 pub use metadata_watch::classify_command as metadata_classification_command;
 pub use metadata_watch::{
     classify_git_metadata_change, GitMetadataChangeKind, GitMetadataEventClassification,

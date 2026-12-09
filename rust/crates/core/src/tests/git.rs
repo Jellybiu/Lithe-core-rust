@@ -1388,6 +1388,38 @@ fn git_write_checks_selected_worktree_conflict_markers_before_committing() {
 }
 
 #[test]
+fn git_local_exclude_plan_matches_shared_fixture() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../../fixtures/git/local-exclude-plan-v1.json"
+    ))
+    .unwrap();
+    let plan = |payload: &Value| -> Value {
+        serde_json::from_str(&execute_json(
+            &serde_json::json!({"id": "exclude", "command": "git.localExcludePlan", "payload": payload})
+                .to_string(),
+        ))
+        .unwrap()
+    };
+    for case in fixture["cases"].as_array().unwrap() {
+        let response = plan(&case["request"]);
+        assert_eq!(response["ok"], true, "{}: {response}", case["name"]);
+        assert_eq!(
+            response["data"]["addition"], case["addition"],
+            "{}",
+            case["name"]
+        );
+    }
+    for case in fixture["invalid"].as_array().unwrap() {
+        let response = plan(&case["request"]);
+        assert_eq!(
+            response["error"]["code"], "invalid_request",
+            "{}: {response}",
+            case["name"]
+        );
+    }
+}
+
+#[test]
 fn git_write_appends_shared_and_local_ignore_patterns_without_duplicates() {
     let root = temporary_root("git-write-ignore");
     fs::create_dir_all(&root).expect("temporary repository should be creatable");
