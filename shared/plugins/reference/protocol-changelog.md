@@ -249,6 +249,12 @@
 
 ## 时间线（新的在上）
 
+### 2026-12-09
+
+| PR | 修改人 | API 编号 | 协议 / 能力 | 改动 |
+| --- | --- | --- | --- | --- |
+| [#309](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/309) | [@Yager-42](https://github.com/Yager-42) | API-41、API-29 | `backend` 0 / `buildSystems` 0 内的补充 | 允许声明了 `buildSystems` 与对应 `onBuildSystem:<id>` 的插件不依赖 `onWorkspaceOpen`、网页或命令即可通过 `backend` 清单校验，并在受信任的本地非独立工作区检测到该插件胜出构建系统的实例时按需启动后端（安全模式、单文件独立窗口和远程工作区不触发此路径；不支持此特性的旧版宿主会以 `plugin.manifest.invalid` 拒绝仅靠该事件激活的 `backend`）。`build.detect` 的回答新增 `detection.backendActivations`（`[{index, pluginID, buildSystemIDs}]`，按 `(pluginID, index)` 去重排序，只包含声明了 `backend` 且本次实际检出实例的胜出请求项，不含无后端、未检出或被高优先级覆盖的插件，同 `pluginID` 的不同请求项各自保留所属 `index`，没有时为 `[]`）。固定样例见 [`detect-backend-activations-v1.json`](../../../rust/fixtures/build/detect-backend-activations-v1.json)。关联 [1lck/Lithe-IDEA#2628](https://github.com/1lck/Lithe-IDEA/issues/2628)。没有新增清单字段、能力版本、宿主方法、通知、错误码或 SDK 代码变更。 |
+
 ### 2026-12-08
 
 | PR | 修改人 | API 编号 | 协议 / 能力 | 改动 |
