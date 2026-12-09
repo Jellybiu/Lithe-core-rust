@@ -19,7 +19,7 @@ const LEGACY_SHOW: &[&str] = &[
     "--find-renames",
 ];
 
-fn git(root: &Path, arguments: &[&str], input: Option<&[u8]>) -> Vec<u8> {
+pub(super) fn git(root: &Path, arguments: &[&str], input: Option<&[u8]>) -> Vec<u8> {
     let deadline = Instant::now() + Duration::from_secs(10);
     let output = lithe_git_host::run(
         Command::new("git").current_dir(root).args(arguments),
@@ -391,4 +391,105 @@ fn git_commit_files_preserves_multiline_git_diagnostics() {
             "payload": {"root": root},
         }),
     );
+}
+
+#[test]
+fn git_commit_files_exact_path_filters_targets_and_rename_sources_in_one_query() {
+    let root = temporary_root("git-commit-file-exact");
+    let _cleanup = Cleanup(root.clone());
+    let paths = path_fixture(&root);
+    let original = blob(&root, b"one unchanged file\n");
+    let distinct = blob(&root, b"backup content\n");
+    let start = commit(&root, &tree(&root, &[(b"config.go", &original)]), &[]);
+    let rename = commit(
+        &root,
+        &tree(
+            &root,
+            &[(b"moved.go", &original), (b"config.go.bak", &distinct)],
+        ),
+        &[&start],
+    );
+    let copy = commit(
+        &root,
+        &tree(&root, &[(b"config.go", &original), (b"copy.go", &original)]),
+        &[&start],
+    );
+    assert!(git_text(
+        &root,
+        &[
+            "diff-tree",
+            "-r",
+            "--no-commit-id",
+            "--name-status",
+            "-M",
+            &start,
+            &rename
+        ],
+        None
+    )
+    .lines()
+    .any(|line| line == "R100\tconfig.go\tmoved.go"));
+    assert!(git_text(
+        &root,
+        &[
+            "diff-tree",
+            "-r",
+            "--no-commit-id",
+            "--name-status",
+            "--find-copies-harder",
+            &start,
+            &copy
+        ],
+        None
+    )
+    .lines()
+    .any(|line| line == "C100\tconfig.go\tcopy.go"));
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../../fixtures/git/commit-files-exact-path-v1.json"
+    ))
+    .unwrap();
+    for case in fixture["cases"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let revision = match case["revision"].as_str().unwrap() {
+            "rename" => &rename,
+            "copy" => &copy,
+            "paths" => &paths,
+            other => panic!("unknown exact path fixture revision {other}"),
+        };
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let records = Arc::clone(&observed);
+        let response: Value = serde_json::from_str(&crate::execute_json_with_events(
+            &json!({
+                "id":name,"command":"git.commitFiles",
+                "payload":{"root":root,"commit":revision,"exactPath":case["exactPath"]},
+                "gitExecution":{"consoleQueries":["log"]},
+            })
+            .to_string(),
+            Arc::new(move |event| {
+                records
+                    .lock()
+                    .unwrap()
+                    .push(serde_json::from_str::<Value>(event).unwrap())
+            }),
+        ))
+        .unwrap();
+        assert_eq!(response["ok"], true, "{name}: {response}");
+        assert_eq!(response["data"], case["expected"], "{name}: {response}");
+        let records = observed.lock().unwrap();
+        assert_eq!(
+            records
+                .iter()
+                .filter(|record| record["type"] == "started")
+                .count(),
+            1,
+            "{name}: {records:?}"
+        );
+    }
+    let nested = root.join("sub");
+    fs::create_dir(&nested).unwrap();
+    let response: Value = serde_json::from_str(&crate::execute_json(
+        &json!({"id":"scope","command":"git.commitFiles","payload":{"root":nested,"commit":start,"exactPath":"config.go"}}).to_string(),
+    )).unwrap();
+    assert_eq!(response["ok"], false, "{response}");
+    assert_eq!(response["error"]["code"], "invalid_request", "{response}");
 }

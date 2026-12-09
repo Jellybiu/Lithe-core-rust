@@ -466,6 +466,9 @@ pub struct GitCommitRequest {
 pub struct GitCommitFilesRequest {
     pub(crate) root: String,
     pub(crate) commit: String,
+    /// Optional Git tree path to match against the names changed by this commit.
+    #[serde(default)]
+    pub(crate) exact_path: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

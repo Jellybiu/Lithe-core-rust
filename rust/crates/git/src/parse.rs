@@ -101,6 +101,7 @@ fn split_commit_date_offset(value: &str) -> (&str, Option<i32>) {
 pub(crate) fn parse_commit_name_status(
     output: &[u8],
     scope: GitRepositoryScope,
+    exact: Option<&str>,
 ) -> Vec<GitCommitFileResponse> {
     let mut files = Vec::new();
     let mut fields = output.split_inclusive(|&byte| byte == 0);
@@ -109,8 +110,10 @@ pub(crate) fn parse_commit_name_status(
             // Git can write line-oriented text before a diff (for example an
             // annotated tag message). Preserve any old display rows without
             // treating text outside the NUL records as a path identity.
-            let text = String::from_utf8_lossy(field.strip_suffix(b"\0").unwrap_or(field));
-            files.extend(text.lines().filter_map(legacy_name_status_row));
+            if exact.is_none() {
+                let text = String::from_utf8_lossy(field.strip_suffix(b"\0").unwrap_or(field));
+                files.extend(text.lines().filter_map(legacy_name_status_row));
+            }
             continue;
         };
         // A scored rename or copy carries two paths. A combined merge status
@@ -119,30 +122,51 @@ pub(crate) fn parse_commit_name_status(
             status.as_bytes(),
             [b'R' | b'C'] | [b'R' | b'C', b'0'..=b'9', ..]
         );
-        let Some(path) = fields
-            .nth(usize::from(has_source))
-            .and_then(|path| path.strip_suffix(b"\0"))
-        else {
+        let source = if has_source {
+            let Some(source) = fields.next().and_then(|field| field.strip_suffix(b"\0")) else {
+                break;
+            };
+            Some(source)
+        } else {
+            None
+        };
+        let Some(path) = fields.next().and_then(|path| path.strip_suffix(b"\0")) else {
             break;
         };
-        if !path.is_empty() {
-            let literal_path = std::str::from_utf8(path)
-                .ok()
-                .filter(|path| {
-                    scope == GitRepositoryScope::RepositoryRoot
-                        && !path
-                            .split('/')
-                            .any(|component| matches!(component, "" | "." | ".."))
-                })
-                .map(str::to_owned);
-            files.push(GitCommitFileResponse {
-                status: status.to_string(),
-                path: commit_path_display(path),
-                literal_path,
-            });
+        if path.is_empty() {
+            continue;
         }
+        let trusted_scope = scope == GitRepositoryScope::RepositoryRoot;
+        let literal_path = trusted_scope.then(|| trusted_commit_path(path)).flatten();
+        if let Some(exact) = exact {
+            // A copy leaves the source in place. Only single-record renames
+            // make a commit part of both source and destination histories.
+            let rename_source = if trusted_scope && status.starts_with('R') {
+                source.and_then(trusted_commit_path)
+            } else {
+                None
+            };
+            if literal_path != Some(exact) && rename_source != Some(exact) {
+                continue;
+            }
+        }
+        files.push(GitCommitFileResponse {
+            status: status.to_string(),
+            path: commit_path_display(path),
+            literal_path: literal_path.map(str::to_owned),
+        });
     }
     files
+}
+
+/// Reads a complete repository-relative path without normalizing its spelling.
+pub(super) fn trusted_commit_path(bytes: &[u8]) -> Option<&str> {
+    let path = std::str::from_utf8(bytes).ok()?;
+    (!path.contains('\0')
+        && !path
+            .split('/')
+            .any(|component| matches!(component, "" | "." | "..")))
+    .then_some(path)
 }
 
 fn name_status_code(field: &[u8]) -> Option<&str> {
@@ -268,6 +292,7 @@ mod commit_name_status_tests {
         let files = parse_commit_name_status(
             b"C100\0source\0copy\\\0RM\0merge\0",
             GitRepositoryScope::RepositoryRoot,
+            None,
         );
         assert_eq!(files.len(), 2);
         assert_eq!(files[0].status, "C100");
@@ -275,5 +300,18 @@ mod commit_name_status_tests {
         assert_eq!(files[0].literal_path.as_deref(), Some("copy\\"));
         assert_eq!(files[1].status, "RM");
         assert_eq!(files[1].literal_path.as_deref(), Some("merge"));
+    }
+
+    #[test]
+    fn exact_commit_name_status_uses_independently_valid_rename_fields() {
+        let data = b"C100\0copy-source\0copy\0RM\0merge\0R100\0from\0invalid-\xff\0R100\0invalid-\xff\0to\0";
+        let paths =
+            |path| parse_commit_name_status(data, GitRepositoryScope::RepositoryRoot, Some(path));
+        assert!(paths("copy-source").is_empty());
+        assert_eq!(paths("copy")[0].status, "C100");
+        assert_eq!(paths("merge")[0].status, "RM");
+        assert_eq!(paths("from")[0].literal_path, None);
+        assert_eq!(paths("to")[0].literal_path.as_deref(), Some("to"));
+        assert!(paths("invalid-�").is_empty());
     }
 }

@@ -3,6 +3,7 @@
 use lithe_platform::paths::slash_separated;
 use lithe_platform::Platform;
 use lithe_protocol::{CoreError, ErrorCode};
+use regex::bytes::Regex;
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
 
@@ -12,6 +13,8 @@ use std::path::{Component, Path, PathBuf};
 pub struct Request {
     root: String,
     path: String,
+    #[serde(default)]
+    for_history: bool,
 }
 
 #[derive(Serialize)]
@@ -21,6 +24,8 @@ pub struct Context {
     root: String,
     path: String,
     ownership: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    history_path: Option<String>,
 }
 
 /// Resolve the parent, keeping a missing suffix for deleted files. The final
@@ -107,6 +112,17 @@ pub fn resolve(request: Request) -> Result<Option<Context>, CoreError> {
     let Some(root) = super::discover_containing_repository(existing)? else {
         return Ok(None);
     };
+    if request.for_history {
+        let selected = super::validate_root(&request.root)?;
+        let selected =
+            super::canonicalize_simplified(Path::new(&selected)).map_err(super::git_path_error)?;
+        if root != selected {
+            return Err(CoreError::new(
+                ErrorCode::InvalidRequest,
+                "File history requires the owning Git repository root",
+            ));
+        }
+    }
     let relative = resolved.strip_prefix(&root).map_err(|_| {
         CoreError::new(
             ErrorCode::InvalidRequest,
@@ -130,11 +146,189 @@ pub fn resolve(request: Request) -> Result<Option<Context>, CoreError> {
         )
     })?;
     let root = slash_separated(root, Platform::HOST).into_owned();
+    let history_path = request
+        .for_history
+        .then(|| indexed_history_path(&root, &relative))
+        .transpose()?;
     Ok(Some(Context {
         root,
         path: relative,
         ownership: "git",
+        history_path,
     }))
+}
+
+fn indexed_history_path(root: &str, path: &str) -> Result<String, CoreError> {
+    let depth = path.bytes().filter(|&byte| byte == b'/').count();
+    let narrow = scan_index(root, path, true, |candidate| {
+        candidate.iter().filter(|&&byte| byte == b'/').count() == depth
+    })?;
+    if matches!(narrow, IndexMatch::KeepRequested) {
+        return Ok(path.to_owned());
+    }
+    // In Unicode simple case folding, ASCII K and S can also match K and ſ.
+    // Git's literal icase pathspec can miss that spelling in any component.
+    let may_miss_unicode = path
+        .bytes()
+        .any(|byte| !byte.is_ascii() || matches!(byte, b'K' | b'k' | b'S' | b's'));
+    if !may_miss_unicode && matches!(narrow, IndexMatch::Missing) {
+        return Ok(path.to_owned());
+    }
+    if !super::commits::git_bool_config(root, "core.ignorecase")? {
+        return Ok(path.to_owned());
+    }
+    if !may_miss_unicode {
+        return Ok(narrow.history_path(path));
+    }
+
+    let folded = Regex::new(&format!(r"(?i)\A{}\z", regex::escape(path))).map_err(|error| {
+        CoreError::new(ErrorCode::InvalidRequest, "Invalid Git history path")
+            .with_details(error.to_string())
+    })?;
+    // Only candidates still present in this complete index read can supply
+    // identity. Preserve Git's own match in addition to the folded spellings.
+    let complete = scan_index(root, path, false, |candidate| {
+        matches!(&narrow, IndexMatch::Unique(previous) if previous == candidate)
+            || folded.is_match(candidate)
+    })?;
+    Ok(complete.history_path(path))
+}
+
+fn scan_index(
+    root: &str,
+    path: &str,
+    narrow: bool,
+    accepts: impl Fn(&[u8]) -> bool,
+) -> Result<IndexMatch, CoreError> {
+    let mut arguments = vec![
+        "ls-files".to_string(),
+        "--cached".to_string(),
+        "--full-name".to_string(),
+        "-z".to_string(),
+    ];
+    if narrow {
+        arguments.extend([
+            "--".to_string(),
+            super::commits::format_literal_pathspec(path, true),
+        ]);
+    }
+
+    // A literal same-depth Git match has the pathspec's byte length.
+    // Simple case folding matches one Unicode scalar to one scalar.
+    let max_path_bytes = path.chars().count().saturating_mul(4);
+    let mut records = IndexRecords::new(max_path_bytes);
+    let mut selection = IndexMatch::Missing;
+    super::observe_git_index_paths(root, &arguments, &mut |chunk| {
+        records.read(chunk, |candidate| {
+            if !matches!(selection, IndexMatch::KeepRequested) && accepts(candidate) {
+                selection.add(path.as_bytes(), candidate);
+            }
+        });
+    })?;
+    records.check_complete()?;
+    Ok(selection)
+}
+
+/// Raw identity counts, independent of repeated conflict stages or UTF-8 decoding.
+enum IndexMatch {
+    Missing,
+    Unique(Vec<u8>),
+    /// An exact match or at least two distinct alternatives keeps the request.
+    KeepRequested,
+}
+
+impl IndexMatch {
+    fn add(&mut self, requested: &[u8], candidate: &[u8]) {
+        if candidate == requested {
+            *self = Self::KeepRequested;
+        } else {
+            match self {
+                Self::Missing => *self = Self::Unique(candidate.to_vec()),
+                Self::Unique(previous) if previous != candidate => *self = Self::KeepRequested,
+                _ => {}
+            }
+        }
+    }
+
+    fn history_path(self, requested: &str) -> String {
+        match self {
+            Self::Unique(candidate) => super::parse::trusted_commit_path(&candidate)
+                .unwrap_or(requested)
+                .to_owned(),
+            _ => requested.to_owned(),
+        }
+    }
+}
+
+/// A NUL-framed index read, retaining at most one path fragment that can match.
+struct IndexRecords {
+    partial: Vec<u8>,
+    max_path_bytes: usize,
+    skipping: bool,
+    ended: bool,
+    trailing_data: bool,
+}
+
+impl IndexRecords {
+    fn new(max_path_bytes: usize) -> Self {
+        Self {
+            partial: Vec::new(),
+            max_path_bytes,
+            skipping: false,
+            ended: false,
+            trailing_data: false,
+        }
+    }
+
+    fn read(&mut self, bytes: &[u8], mut accept: impl FnMut(&[u8])) {
+        for field in bytes.split_inclusive(|&byte| byte == 0) {
+            if self.ended {
+                self.trailing_data = true;
+                return;
+            }
+            let Some(record) = field.strip_suffix(b"\0") else {
+                self.append(field);
+                return;
+            };
+            if self.partial.is_empty() && !self.skipping {
+                if record.is_empty() {
+                    self.ended = true;
+                } else if record.len() <= self.max_path_bytes {
+                    accept(record);
+                }
+            } else {
+                self.append(record);
+                if !self.skipping {
+                    accept(&self.partial);
+                }
+                self.partial.clear();
+                self.skipping = false;
+            }
+        }
+    }
+
+    fn append(&mut self, fragment: &[u8]) {
+        if self.skipping {
+            return;
+        }
+        if fragment.len() > self.max_path_bytes - self.partial.len() {
+            self.partial.clear();
+            self.skipping = true;
+        } else {
+            self.partial.extend_from_slice(fragment);
+        }
+    }
+
+    fn check_complete(&self) -> Result<(), CoreError> {
+        if self.ended && !self.trailing_data {
+            Ok(())
+        } else {
+            Err(CoreError::new(
+                ErrorCode::ParseFailed,
+                "Git did not return a complete index path list",
+            ))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -177,6 +371,7 @@ mod tests {
             resolve(Request {
                 root: root.into(),
                 path: path.into(),
+                for_history: false,
             })
             .unwrap()
         }
@@ -185,6 +380,67 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn index_records_keep_matching_paths_across_chunk_boundaries() {
+        let input = "much-too-long-for-the-buffer\0école.go\0\0".as_bytes();
+        for split in 0..=input.len() {
+            let mut records = IndexRecords::new("école.go".len());
+            let mut paths = Vec::new();
+            for chunk in [&input[..split], &input[split..]] {
+                records.read(chunk, |path| paths.push(path.to_vec()));
+            }
+            records.check_complete().unwrap();
+            assert_eq!(paths, ["école.go".as_bytes()], "split at {split}");
+        }
+    }
+
+    #[test]
+    fn index_records_require_one_terminal_field_and_no_more_data() {
+        for input in [
+            &b""[..],
+            b"match.go",
+            b"match.go\0",
+            b"match.go\0\0unexpected",
+            b"match.go\0\0\0",
+        ] {
+            let mut records = IndexRecords::new(8);
+            for chunk in input.chunks(1) {
+                records.read(chunk, |_| {});
+            }
+            assert!(
+                matches!(
+                    records.check_complete().unwrap_err().code,
+                    ErrorCode::ParseFailed
+                ),
+                "{input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn observed_index_query_cancels_after_real_git_output() {
+        let operation_id = format!("index-observer-cancel-{}", std::process::id());
+        let _scope =
+            lithe_protocol::cancellation::Scope::begin(Some(operation_id.clone()), Some(5_000));
+        let repos = Repositories::new();
+        let root = repos.root("first");
+        fs::write(Path::new(&root).join("tracked.go"), "fixture\n").unwrap();
+        let added = super::super::run_git(Path::new(&root), &["add", "--", "tracked.go"]).unwrap();
+        assert_eq!(added.exit_code, 0, "{added:?}");
+
+        let mut observed = Vec::new();
+        let arguments = ["ls-files".into(), "-z".into()];
+        let result = super::super::observe_git_index_paths(&root, &arguments, &mut |chunk| {
+            if observed.is_empty() {
+                assert!(lithe_protocol::cancellation::cancel(&operation_id));
+            }
+            observed.extend_from_slice(chunk);
+        });
+        assert!(!observed.is_empty());
+        assert!(!observed.ends_with(b"\0\0"), "{observed:?}");
+        assert!(matches!(result.unwrap_err().code, ErrorCode::Cancelled));
     }
 
     #[test]
@@ -247,7 +503,8 @@ mod tests {
         let root = repos.root("first");
         assert!(resolve(Request {
             root,
-            path: "missing/../file".into()
+            path: "missing/../file".into(),
+            for_history: false,
         })
         .is_err());
     }
