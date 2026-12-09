@@ -1692,18 +1692,25 @@ repository-relative `path`, optional `originalPath`, and the two-character Git
 `status`) and optional `deleteAddedFiles` (default false). It returns ordered
 `steps` containing `operation` and literal `paths`. Added and copied destinations
 are unstaged while their disk contents remain by default; renames restore both
-paths. Adjacent compatible operations are batched. Unsafe, overlapping or
-ambiguous identities are rejected. `git.rollbackPrepare` also accepts `root`,
-checks selected identities using bounded literal-path Git status queries, and
-fails with `GIT_ROLLBACK_STALE_SELECTION` if any selected identity changed.
+paths. A `discardAll` step for staged renames also contains `renameSources`,
+the original paths of those renames. Adjacent compatible operations are
+batched, including their rename sources. Unsafe, overlapping or ambiguous
+identities are rejected. `git.rollbackPrepare` also accepts `root` and checks
+selected identities using bounded literal-path Git status queries. It returns
+`invalid_request` with message `GIT_ROLLBACK_STALE_SELECTION` if a selected
+identity changed or a staged rename's original path is occupied. This includes
+replacement directories with untracked or ignored children and different
+spellings that address the original path on the worktree filesystem. A
+case-only rename is allowed when both paths resolve to its staged destination
+entry.
 Untracked directories are expanded to the untracked files observed at prepare
 time; a file created later is not included in the resulting deletion steps.
 The 10,000-entry limit applies to the input selection, not the number of files
 inside a selected directory. Callers should prepare after confirmation and
-execute steps in order, stopping on failure and refreshing after any attempted
-write. This status check cannot detect content changes that preserve the same
-status or lock out external Git clients between preparation and writes; it is
-not a content snapshot or an atomic transaction.
+pass each step's `paths` and optional `renameSources` unchanged, stopping on
+failure and refreshing after any attempted write. This status check cannot
+detect content changes that preserve the same status or lock out external Git
+clients between the last check and a write.
 
 `git.reconcileDeletedSelection` accepts a repository `root` and the selected
 pre-delete `changes` (`path`, two-character `status`). Under the repository
@@ -1762,8 +1769,15 @@ See the [shared fixture](../fixtures/git/local-exclude-plan-v1.json).
 `operationAbort`, `operationSkip`, `createTag`, and `deleteTag`. Optional fields are `paths`, `reference`, `referenceKind`,
 `gitReference`, `revision`, `revisions`, `name`, `message`, `lightweight`, `signed`, `remote`, `destination`, `mode`,
 `includeUntracked`, `checkout`, `amend`, `author`, `signOff`, `force`, `pushTags`, `expectedPush`, `autoStash`,
-`worktreeMode`, `noCheckout`, `expectedBranch`, and `expectedState`. The four history actions require the reviewed `expectedState`
-described below; earlier unreviewed history-write callers must migrate.
+`worktreeMode`, `noCheckout`, `expectedBranch`, `expectedState`, and `renameSources`.
+The four history actions require the reviewed `expectedState` described below.
+`renameSources` is a nonempty subset of `paths` accepted only with `discardAll`.
+Omission keeps the existing discard behavior. When supplied, the writer checks
+staged rename source occupancy under the repository write lease before any Git
+mutation. A conflicting entry aborts with `operationError.code: invalid_request`
+and message `GIT_ROLLBACK_STALE_SELECTION`, preserving read-only Git invocations
+in the response. A verified case-only alias is moved back before restoring the
+original file from HEAD.
 
 `pull` optionally accepts `expectedBranch` as a complete local `refs/heads/*`
 identity for a background update whose host has already fetched. Core pins that

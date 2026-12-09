@@ -2,6 +2,7 @@
 //! mutations routed through one request.
 
 use super::*;
+use std::collections::{BTreeSet, HashMap};
 
 // Shared by ordinary staging and reviewed commit selection under its existing lease.
 pub(crate) fn stage_paths(root: &str, paths: &[String]) -> Result<GitCommandResponse, CoreError> {
@@ -95,6 +96,21 @@ fn write_with_trace(request: GitWriteRequest) -> Result<GitCommandResponse, Core
             "Commit state preconditions require a commit or push operation",
         ));
     }
+    let rename_sources = if let Some(sources) = &request.rename_sources {
+        let paths: HashSet<_> = request.paths.iter().map(String::as_str).collect();
+        if request.operation != "discardAll"
+            || sources.is_empty()
+            || sources.iter().any(|path| !paths.contains(path.as_str()))
+        {
+            return Err(CoreError::new(
+                ErrorCode::InvalidRequest,
+                "Rename sources must be a nonempty subset of discardAll paths",
+            ));
+        }
+        sources.iter().map(String::as_str).collect()
+    } else {
+        BTreeSet::new()
+    };
     let root = validate_root(&request.root)?;
     // Every typed writer shares the same repository lease, including linked
     // worktrees. Clone has no existing repository whose state it could race.
@@ -110,11 +126,11 @@ fn write_with_trace(request: GitWriteRequest) -> Result<GitCommandResponse, Core
         "unstage" => return unstage_paths(&root, &request.paths),
         "discard" => {
             let paths = validate_paths(&request.paths)?;
-            return discard_paths(&root, &paths, false);
+            return discard_paths(&root, &paths, false, &rename_sources);
         }
         "discardAll" => {
             let paths = validate_paths(&request.paths)?;
-            return discard_paths(&root, &paths, true);
+            return discard_paths(&root, &paths, true, &rename_sources);
         }
         "stageAll" => arguments = vec!["add".into(), "--all".into()],
         "commit" => {
@@ -613,11 +629,13 @@ fn discard_paths(
     root: &str,
     paths: &[String],
     include_staged: bool,
+    rename_sources: &BTreeSet<&str>,
 ) -> Result<GitCommandResponse, CoreError> {
     let mut tracked = Vec::new();
     let mut untracked = Vec::new();
     let mut tracked_paths = HashSet::new();
     let mut untracked_paths = HashSet::new();
+    let mut staged_moves = HashMap::new();
     let literal_paths = [("GIT_LITERAL_PATHSPECS".to_string(), "1".to_string())];
     let mut final_response = successful_git_result();
     // Rollback is often called once per selected file. Never enumerate unrelated
@@ -628,8 +646,15 @@ fn discard_paths(
             "--porcelain=v2".to_string(),
             "-z".to_string(),
             "--untracked-files=all".to_string(),
-            "--".to_string(),
         ];
+        if batch
+            .iter()
+            .any(|path| rename_sources.contains(path.as_str()))
+        {
+            // Directory ignore rules must still report the exact source file.
+            arguments.push("--ignored=traditional".to_string());
+        }
+        arguments.push("--".to_string());
         arguments.extend_from_slice(batch);
         let status = execute_git_with_environment(root, &arguments, None, true, &literal_paths)?;
         if status.exit_code != 0 {
@@ -638,15 +663,74 @@ fn discard_paths(
         // The shared parser consumes rename source records too; a source name
         // beginning with `?? ` must not be mistaken for an untracked path.
         for change in parse_status(status.stdout.as_bytes(), true) {
-            if change.untracked {
-                untracked_paths.insert(change.path);
-            } else {
-                tracked_paths.insert(change.path);
+            match change.status.as_str() {
+                // Both rename paths may fall in different status batches. Check
+                // the observed disk entry against the prepared source, even
+                // when this batch has no rename record of its own.
+                "??" | "!!" if rename_sources.contains(change.path.as_str()) => {
+                    return Err(rollback::stale_selection());
+                }
+                "!!" => {}
+                "??" => {
+                    untracked_paths.insert(change.path);
+                }
+                _ => {
+                    if let Some(original) = change.original_path.filter(|path| {
+                        change.status.starts_with('R') && rename_sources.contains(path.as_str())
+                    }) {
+                        staged_moves.insert(original, change.path.clone());
+                    }
+                    tracked_paths.insert(change.path);
+                }
             }
         }
         final_response = status;
     }
+
+    let mut case_moves = Vec::new();
+    if !rename_sources.is_empty() {
+        let selected: HashSet<_> = paths.iter().map(String::as_str).collect();
+        let mut candidates_by_spelling = None;
+        for &original in rename_sources {
+            if let Some(destination) = rollback::verify_original_slot(root, original, || {
+                let staged = match staged_moves.remove(original) {
+                    Some(destination) => Some(destination),
+                    None => {
+                        let candidates = candidates_by_spelling.get_or_insert_with(|| {
+                            let mut by_spelling: HashMap<_, BTreeSet<_>> = HashMap::new();
+                            for &path in &selected {
+                                if !rename_sources.contains(path) {
+                                    by_spelling
+                                        .entry(rollback::folded_spelling(path))
+                                        .or_default()
+                                        .insert(path);
+                                }
+                            }
+                            by_spelling
+                        });
+                        let possible_targets = candidates.get(&rollback::folded_spelling(original));
+                        find_staged_case_destination(
+                            root,
+                            original,
+                            possible_targets,
+                            &literal_paths,
+                        )?
+                    }
+                };
+                Ok(staged.filter(|path| selected.contains(path.as_str())))
+            })? {
+                case_moves.push((original, destination));
+            }
+        }
+    }
+    let moved: HashSet<_> = case_moves
+        .iter()
+        .map(|(_, destination)| destination.as_str())
+        .collect();
     for path in paths {
+        if moved.contains(path.as_str()) {
+            continue;
+        }
         // A summarized untracked directory (`dir/`) is reported file by file.
         // A staged deletion can coexist with an untracked disk copy at the
         // same path. Restore rather than cleaning that retained copy.
@@ -660,6 +744,29 @@ fn discard_paths(
             untracked.push(path.clone());
         } else {
             tracked.push(path.clone());
+        }
+    }
+
+    for (original, destination) in &case_moves {
+        // With two spellings for one entry, a combined restore can remove
+        // the destination after writing the original. Move it back first.
+        // Reconfirm the alias immediately before allowing a forced Git move,
+        // which Git may require even if the volume aliases the two spellings.
+        if rollback::verify_original_slot(root, original, || Ok(Some(destination.clone())))?
+            .is_none()
+        {
+            return Err(rollback::stale_selection());
+        }
+        let arguments = vec![
+            "mv".into(),
+            "--force".into(),
+            "--".into(),
+            destination.clone(),
+            original.to_string(),
+        ];
+        let response = execute_git_with_environment(root, &arguments, None, false, &literal_paths)?;
+        if response.exit_code != 0 {
+            return Ok(response);
         }
     }
 
@@ -707,4 +814,48 @@ fn discard_paths(
         final_response = cleaned;
     }
     Ok(final_response)
+}
+
+fn find_staged_case_destination(
+    root: &str,
+    original: &str,
+    possible_targets: Option<&BTreeSet<&str>>,
+    literal_paths: &[(String, String)],
+) -> Result<Option<String>, CoreError> {
+    let Some(targets) = possible_targets else {
+        return Ok(None);
+    };
+    let path_bytes = std::iter::once(original)
+        .chain(targets.iter().copied())
+        .map(|name| name.len() + 1)
+        .sum::<usize>();
+    if path_bytes > LS_FILES_PATHSPEC_BUDGET {
+        return Ok(None);
+    }
+    // Both literal paths must be present in one status request to recover
+    // the rename record. Git's icase pathspec can hide Unicode destinations.
+    let mut args = vec![
+        "status".into(),
+        "--porcelain=v2".into(),
+        "-z".into(),
+        "--untracked-files=no".into(),
+        "--".into(),
+        original.to_owned(),
+    ];
+    args.extend(targets.iter().map(|name| name.to_string()));
+    let status = execute_git_with_environment(root, &args, None, true, literal_paths)?;
+    if status.exit_code != 0 {
+        return Err(CoreError::new(
+            ErrorCode::ProcessFailed,
+            "Could not verify staged rename destination",
+        ));
+    }
+    Ok(parse_status(status.stdout.as_bytes(), true)
+        .into_iter()
+        .find(|change| {
+            change.status.starts_with('R')
+                && change.original_path.as_deref() == Some(original)
+                && targets.contains(change.path.as_str())
+        })
+        .map(|change| change.path))
 }

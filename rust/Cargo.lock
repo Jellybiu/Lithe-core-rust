@@ -1336,6 +1336,7 @@ name = "lithe-git"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "caseless",
  "chrono",
  "lithe-ai",
  "lithe-core-rules",
@@ -1499,10 +1500,12 @@ name = "lithe-platform-tests"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "lithe-git",
  "lithe-git-host",
  "lithe-lsp-transport",
  "lithe-mcp-probe",
  "lithe-platform",
+ "lithe-protocol",
  "serde_json",
  "windows-sys",
 ]
