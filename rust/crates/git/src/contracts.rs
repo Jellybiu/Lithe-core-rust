@@ -98,6 +98,9 @@ pub struct GitWatchContextResponse {
     pub(crate) repository_root: String,
     pub(crate) git_directory: String,
     pub(crate) git_common_directory: String,
+    /// Effective Git case matching when the caller requests it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) ignore_case: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]

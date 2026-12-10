@@ -1311,10 +1311,13 @@ GitHub command shapes, authorization behavior, and supported pull-request
 operations are documented in [`github.md`](github.md). Rust Core performs no
 network or credential I/O for these commands.
 
-`git.watchContext` accepts `{ "root": string }`. When `root` is not inside a
-Git repository, it returns `null`. Otherwise it returns
-`{ "repositoryRoot": string, "gitDirectory": string, "gitCommonDirectory": string }`;
-all three fields are absolute filesystem paths.
+`git.watchContext` accepts `{ "root": string, "includeIgnoreCase"?: boolean }`.
+When `root` is not inside a Git repository, it returns `null`. Otherwise it
+returns `{ "repositoryRoot": string, "gitDirectory": string, "gitCommonDirectory": string }`;
+all three fields are absolute filesystem paths. With `includeIgnoreCase: true`,
+the checkout's host reads the effective `core.ignoreCase` value through Git and
+returns it as `ignoreCase`. An unset Git key is false. Without the opt-in the
+response omits the field and the configuration query is skipped.
 
 `git.pullRequestContext` accepts `{ "root": string }` and returns
 `currentBranch`, `suggestedBaseBranch`, `suggestedPublishBranch`,
@@ -1767,13 +1770,17 @@ same status and races after the last check are not an atomic snapshot guarantee.
 `git.localExcludePlan` takes a UTF-8 repository-relative Git `path` and optional
 `existingBase64` (the standard padded Base64 encoding of the raw `info/exclude`
 bytes, empty by default). Paths use Git's `/` separators regardless of the
-client operating system, and a final `/` marks a directory. Invalid paths or
-Base64 return `invalid_request`.
+client operating system, and a final `/` marks a directory. The caller can
+supply `ignoreCase` from the target repository's effective `core.ignoreCase`
+setting (omit it for case-sensitive matching). Invalid inputs return
+`invalid_request`.
 
 The response is `{ "addition": "..." }`. The text is empty when an exact
-generated rule or its equivalent former desktop spelling is already present,
-including LF and CRLF lines. Otherwise it contains a root-anchored literal rule
-ending in LF, preceded by LF if the current file has an unterminated line.
+generated rule or its equivalent former desktop spelling is already present
+and the last matching rule in the same file does not negate it. Both LF and
+CRLF input lines are supported. Otherwise the response contains a root-anchored
+literal rule ending in LF, preceded by LF if the current file has an
+unterminated line.
 Existing bytes, including comments and unrelated ignore rules, stay as they
 are. The caller resolves the Git metadata location and owns reading, appending,
 and any file-version check. The command performs no file I/O.

@@ -91,11 +91,15 @@ fn contract_path(path: &Path) -> String {
 }
 
 fn watch_context(root: &Path) -> Value {
+    request_watch_context(json!({ "root": root }))
+}
+
+fn request_watch_context(payload: Value) -> Value {
     let request = json!({
         "id": "git-watch-context",
         "command": "git.watchContext",
         "timeoutMilliseconds": 5000,
-        "payload": { "root": root }
+        "payload": payload
     });
     serde_json::from_str(&execute_json(
         &serde_json::to_string(&request).expect("watch context request should encode"),
@@ -131,7 +135,12 @@ fn watch_context_resolves_an_ordinary_repository_from_a_nested_workspace() {
         &workspace,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     );
-    let response = watch_context(&workspace);
+    git(&repository, &["config", "core.ignoreCase", "false"]);
+    assert!(watch_context(&workspace)["data"]
+        .get("ignoreCase")
+        .is_none());
+    let response = request_watch_context(json!({"root": workspace, "includeIgnoreCase": true}));
+    assert_eq!(response["data"]["ignoreCase"], false, "{response}");
 
     assert_context(
         &response,

@@ -51,6 +51,9 @@ pub struct GitStatusRequest {
 /// Request for the directories and files a host watcher should observe.
 pub struct GitWatchContextRequest {
     pub(crate) root: String,
+    /// Also reads the repository setting needed for Git exclude matching.
+    #[serde(default)]
+    pub(crate) include_ignore_case: bool,
 }
 
 #[derive(Debug, Deserialize)]
