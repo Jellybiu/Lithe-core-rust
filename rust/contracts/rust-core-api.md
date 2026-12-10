@@ -887,6 +887,7 @@ or removing a command fails until the table changes in the same commit.
 | `git.localExcludePlan` | Plan an append to Git's checkout-local exclude file without file I/O |
 | `git.rollbackPlan` | Plan whole-file rollback from explicit Git status identities without reading or changing a repository |
 | `git.rollbackPrepare` | Recheck selected identities against the repository and return rollback steps |
+| `git.rollbackTargets` | Pick the active change list's changes a toolbar rollback asks about: staged changes, else the row selection, else the whole list |
 | `git.prepareCommitSelection` | Prepare and verify the real indexes for explicitly selected changes |
 | `git.reconcileDeletedSelection` | Clear missing selected staged additions after filesystem deletion |
 | `git.changelists` | Reduce local ChangeList metadata and project membership and commit scope |
@@ -1711,6 +1712,27 @@ pass each step's `paths` and optional `renameSources` unchanged, stopping on
 failure and refreshing after any attempted write. This status check cannot
 detect content changes that preserve the same status or lock out external Git
 clients between the last check and a write.
+
+`git.rollbackTargets` accepts `changes`, the active change list's changes of one
+repository in the order the host shows them (each `{ path, staged? }`: a nonempty
+repository-relative path and whether the change has something staged in the real
+index; a path appears at most once staged and once unstaged, as a staged deletion
+with the untracked copy `git rm --cached` leaves on disk), and an optional `selection`, the change list's row selection as
+`workspace.rowSelection.reduce` returns it. It returns `{ indices }`, the
+ascending positions in `changes` of the changes a toolbar rollback asks about.
+Staged changes win. Without them, the scope is the changes the selection covers:
+its `targets` when rows are marked, else the selected row, where a selected or
+marked folder covers the changes inside it, also when it is an untracked directory
+summary that ends with `/` (`src/` covers `src/a.go` but not a change at `src`). A selection that covers none of
+`changes`, because its rows went away or belong to another list, counts as no
+selection, and the scope is every change; the result is empty only when
+`changes` is. Hosts present the changes at those positions for confirmation and
+plan the rollback with `git.rollbackPlan` or `git.rollbackPrepare`; nothing reads
+or changes a repository. Rows name changes by path alone, so a list that spans
+repositories is sent one repository at a time: an empty path, a path staged twice
+or unstaged twice, more than 2^20 changes, the selection
+errors of `workspace.rowSelection.reduce` and unknown fields return
+`invalid_request`. See `rust/fixtures/git/rollback-targets-v1.json`.
 
 `git.reconcileDeletedSelection` accepts a repository `root` and the selected
 pre-delete `changes` (`path`, two-character `status`). Under the repository
