@@ -1420,6 +1420,62 @@ fn git_local_exclude_plan_matches_shared_fixture() {
 }
 
 #[test]
+fn git_local_exclude_plan_restores_ignored_status_after_a_later_negation() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+
+    let root = temporary_root("git-local-exclude-order");
+    fs::create_dir_all(&root).expect("temporary repository should be creatable");
+    let run = |arguments: &[&str]| {
+        Command::new("git")
+            .args(arguments)
+            .current_dir(&root)
+            .output()
+            .expect("git should be available")
+    };
+    assert!(run(&["init", "-q"]).status.success());
+    assert!(
+        run(&["config", "core.excludesFile", ".git/no-global-excludes"])
+            .status
+            .success()
+    );
+    let exclude = root.join(".git/info/exclude");
+    let existing = b"/build\\ output.log\n!/build*.log\n";
+    let path = "build output.log";
+    fs::write(&exclude, existing).expect("local exclude file should be writable");
+    fs::write(root.join(path), "build log\n").expect("untracked file should be writable");
+    let untracked = || {
+        let output = run(&["ls-files", "--others", "--exclude-standard", "-z"]);
+        assert!(output.status.success(), "{output:?}");
+        output.stdout
+    };
+    assert_eq!(untracked(), b"build output.log\0");
+
+    let plan = |existing: &[u8]| -> Value {
+        serde_json::from_str(&execute_json(
+            &serde_json::json!({
+                "id": "exclude-order",
+                "command": "git.localExcludePlan",
+                "payload": {"path": path, "existingBase64": STANDARD.encode(existing)},
+            })
+            .to_string(),
+        ))
+        .expect("exclude plan should be JSON")
+    };
+    let response = plan(existing);
+    assert_eq!(response["ok"], true, "{response}");
+    let addition = response["data"]["addition"].as_str().expect("append text");
+    let updated = [existing.as_slice(), addition.as_bytes()].concat();
+    fs::write(exclude, &updated).expect("local exclude file should be writable");
+    let remaining = untracked();
+    let second_plan = plan(&updated);
+    fs::remove_dir_all(root).expect("temporary workspace should be removable");
+
+    assert_eq!(addition, "/build\\ output.log\n");
+    assert!(remaining.is_empty(), "Git still reports {remaining:?}");
+    assert_eq!(second_plan["data"]["addition"], "", "{second_plan}");
+}
+
+#[test]
 fn git_write_appends_shared_and_local_ignore_patterns_without_duplicates() {
     let root = temporary_root("git-write-ignore");
     fs::create_dir_all(&root).expect("temporary repository should be creatable");

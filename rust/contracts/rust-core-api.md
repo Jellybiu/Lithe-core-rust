@@ -1749,9 +1749,11 @@ client operating system, and a final `/` marks a directory. Invalid paths or
 Base64 return `invalid_request`.
 
 The response is `{ "addition": "..." }`. The text is empty when an exact
-generated rule or its equivalent former desktop spelling is already present,
-including LF and CRLF lines. Otherwise it contains a root-anchored literal rule
-ending in LF, preceded by LF if the current file has an unterminated line.
+generated rule or its equivalent former desktop spelling is already present
+and the last matching rule in the same file does not negate it. Both LF and
+CRLF input lines are supported. Otherwise the response contains a root-anchored
+literal rule ending in LF, preceded by LF if the current file has an
+unterminated line.
 Existing bytes, including comments and unrelated ignore rules, stay as they
 are. The caller resolves the Git metadata location and owns reading, appending,
 and any file-version check. The command performs no file I/O.
