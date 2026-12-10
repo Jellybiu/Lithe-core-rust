@@ -88,6 +88,8 @@ struct LocalExcludePlanRequest {
     path: String,
     #[serde(default)]
     existing_base64: String,
+    #[serde(default)]
+    ignore_case: bool,
 }
 
 /// Plans the bytes to append to a host's checkout-local exclude file without
@@ -118,8 +120,13 @@ pub fn local_exclude_plan_command(
     // Git trims unescaped trailing spaces on a file rule. Such a legacy rule
     // may ignore a different file, so it cannot stand in for the new rule.
     let legacy = (directory || !body.ends_with(' ')).then(|| escape_pattern(body, directory, true));
+    let case = if request.ignore_case {
+        Case::Fold
+    } else {
+        Case::Sensitive
+    };
     let needs_append = last_exact_rule(&existing, &pattern, legacy.as_deref())
-        .is_none_or(|line| is_overridden(&existing, line, body, directory));
+        .is_none_or(|line| is_overridden(&existing, line, body, directory, case));
     let addition = plan_addition(&existing, needs_append.then_some(pattern));
     Ok(serde_json::json!({ "addition": addition }))
 }
@@ -159,7 +166,13 @@ fn last_exact_rule(existing: &[u8], pattern: &str, legacy: Option<&str>) -> Opti
 }
 
 /// Git gives the last matching line in one exclude file precedence.
-fn is_overridden(existing: &[u8], exact_line: usize, path: &str, directory: bool) -> bool {
+fn is_overridden(
+    existing: &[u8],
+    exact_line: usize,
+    path: &str,
+    directory: bool,
+    case: Case,
+) -> bool {
     let basename = path.rfind('/').map(|index| index + 1);
     gix_ignore::parse(existing, false)
         .filter(|(_, line, _)| *line > exact_line)
@@ -168,7 +181,7 @@ fn is_overridden(existing: &[u8], exact_line: usize, path: &str, directory: bool
                 path.as_bytes().into(),
                 basename,
                 Some(directory),
-                Case::Sensitive,
+                case,
                 Mode::NO_MATCH_SLASH_LITERAL,
             )
         })

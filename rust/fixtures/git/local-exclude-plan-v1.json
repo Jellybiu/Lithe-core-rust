@@ -172,6 +172,33 @@
         "existingBase64": "L2J1aWxkMS5sb2cKIS9idWlsZFv/MV0ubG9nCg=="
       },
       "addition": "/build1.log\n"
+    },
+    {
+      "name": "case-sensitive rules keep a differently cased negation from overriding an exact rule",
+      "request": {
+        "path": "output.log",
+        "existingBase64": "L291dHB1dC5sb2cKIS9PVVRQVVQqLkxPRwo=",
+        "ignoreCase": false
+      },
+      "addition": ""
+    },
+    {
+      "name": "case-insensitive rules allow a differently cased negation to win",
+      "request": {
+        "path": "output.log",
+        "existingBase64": "L291dHB1dC5sb2cKIS9PVVRQVVQqLkxPRwo=",
+        "ignoreCase": true
+      },
+      "addition": "/output.log\n"
+    },
+    {
+      "name": "case-insensitive rules also allow a final positive glob to win",
+      "request": {
+        "path": "output.log",
+        "existingBase64": "L291dHB1dC5sb2cKIS9vdXRwdXQqLmxvZwovT1VUUFVUKi5MT0cK",
+        "ignoreCase": true
+      },
+      "addition": ""
     }
   ],
   "invalid": [
@@ -234,6 +261,13 @@
       "name": "repeated directory marker",
       "request": {
         "path": "build//"
+      }
+    },
+    {
+      "name": "ignoreCase must be a boolean",
+      "request": {
+        "path": "output.log",
+        "ignoreCase": "true"
       }
     }
   ]

@@ -24,10 +24,18 @@ pub fn watch_context(
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     )?;
 
+    let repository_root = canonical_git_output(repository_root, "repository root")?;
+    let git_directory = canonical_git_output(git_directory, "Git directory")?;
+    let git_common_directory = canonical_git_output(git_common_directory, "Git common directory")?;
+    let ignore_case = request
+        .include_ignore_case
+        .then(|| commits::git_bool_config(&repository_root, "core.ignorecase"))
+        .transpose()?;
     Ok(Some(GitWatchContextResponse {
-        repository_root: canonical_git_output(repository_root, "repository root")?,
-        git_directory: canonical_git_output(git_directory, "Git directory")?,
-        git_common_directory: canonical_git_output(git_common_directory, "Git common directory")?,
+        repository_root,
+        git_directory,
+        git_common_directory,
+        ignore_case,
     }))
 }
 

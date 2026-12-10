@@ -1439,40 +1439,58 @@ fn git_local_exclude_plan_restores_ignored_status_after_a_later_negation() {
             .success()
     );
     let exclude = root.join(".git/info/exclude");
-    let existing = b"/build\\ output.log\n!/build*.log\n";
     let path = "build output.log";
-    fs::write(&exclude, existing).expect("local exclude file should be writable");
     fs::write(root.join(path), "build log\n").expect("untracked file should be writable");
     let untracked = || {
         let output = run(&["ls-files", "--others", "--exclude-standard", "-z"]);
         assert!(output.status.success(), "{output:?}");
         output.stdout
     };
-    assert_eq!(untracked(), b"build output.log\0");
-
-    let plan = |existing: &[u8]| -> Value {
+    let plan = |existing: &[u8], ignore_case: bool| -> Value {
         serde_json::from_str(&execute_json(
             &serde_json::json!({
                 "id": "exclude-order",
                 "command": "git.localExcludePlan",
-                "payload": {"path": path, "existingBase64": STANDARD.encode(existing)},
+                "payload": {
+                    "path": path,
+                    "existingBase64": STANDARD.encode(existing),
+                    "ignoreCase": ignore_case,
+                },
             })
             .to_string(),
         ))
         .expect("exclude plan should be JSON")
     };
-    let response = plan(existing);
-    assert_eq!(response["ok"], true, "{response}");
-    let addition = response["data"]["addition"].as_str().expect("append text");
-    let updated = [existing.as_slice(), addition.as_bytes()].concat();
-    fs::write(exclude, &updated).expect("local exclude file should be writable");
-    let remaining = untracked();
-    let second_plan = plan(&updated);
-    fs::remove_dir_all(root).expect("temporary workspace should be removable");
+    for (ignore_case, negation, append) in [
+        (false, "!/build*.log", true),
+        (true, "!/BUILD*.LOG", true),
+        (false, "!/BUILD*.LOG", false),
+        (true, "!/build*.log\n/BUILD*.LOG", false),
+    ] {
+        assert!(run(&[
+            "config",
+            "core.ignoreCase",
+            if ignore_case { "true" } else { "false" },
+        ])
+        .status
+        .success());
+        let existing = format!("/build\\ output.log\n{negation}\n");
+        fs::write(&exclude, &existing).expect("local exclude file should be writable");
+        let before = untracked();
+        assert_eq!(!before.is_empty(), append, "{existing:?}");
 
-    assert_eq!(addition, "/build\\ output.log\n");
-    assert!(remaining.is_empty(), "Git still reports {remaining:?}");
-    assert_eq!(second_plan["data"]["addition"], "", "{second_plan}");
+        let response = plan(existing.as_bytes(), ignore_case);
+        assert_eq!(response["ok"], true, "{response}");
+        let addition = response["data"]["addition"].as_str().expect("append text");
+        assert_eq!(addition, if append { "/build\\ output.log\n" } else { "" });
+        let updated = [existing.as_bytes(), addition.as_bytes()].concat();
+        fs::write(&exclude, &updated).expect("local exclude file should be writable");
+        let remaining = untracked();
+        let second_plan = plan(&updated, ignore_case);
+        assert!(remaining.is_empty(), "Git still reports {remaining:?}");
+        assert_eq!(second_plan["data"]["addition"], "", "{second_plan}");
+    }
+    fs::remove_dir_all(root).expect("temporary workspace should be removable");
 }
 
 #[test]

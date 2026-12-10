@@ -717,6 +717,7 @@ fn remote_symlink_repository_discovery_keeps_identity_for_status_and_stage() {
 fn discovered_repository_keeps_host_identity(symlink: bool) {
     let host = HostFixture::new();
     host.git(&["init", "-q", "-b", "main"]);
+    host.git(&["config", "core.ignoreCase", "true"]);
     let repository = host.root.join("host");
     std::fs::write(repository.join("remote.txt"), "remote only\n").unwrap();
     let remote_root = if symlink {
@@ -765,6 +766,7 @@ fn discovered_repository_keeps_host_identity(symlink: bool) {
         assert_eq!(response["data"]["exitCode"], 0, "{response}");
     };
     local_git(&["init", "-q", "-b", "main"]);
+    local_git(&["config", "core.ignoreCase", "false"]);
     std::fs::write(expected.join("local.txt"), "local sentinel\n").unwrap();
     local_git(&["add", "local.txt"]);
     let index = std::fs::read(expected.join(".git/index")).unwrap();
@@ -792,6 +794,16 @@ fn discovered_repository_keeps_host_identity(symlink: bool) {
     let context = routed("git.watchContext", json!({"root": root}));
     assert_eq!(context["repositoryRoot"], json!(expected));
     assert_eq!(context["gitCommonDirectory"], json!(expected.join(".git")));
+    assert!(context.get("ignoreCase").is_none());
+    let exclude_context = routed(
+        "git.watchContext",
+        json!({"root": root, "includeIgnoreCase": true}),
+    );
+    assert_eq!(
+        exclude_context["gitCommonDirectory"],
+        context["gitCommonDirectory"]
+    );
+    assert_eq!(exclude_context["ignoreCase"], true, "{exclude_context}");
     let staged = routed(
         "git.write",
         json!({"root": root, "operation": "stage", "paths": ["remote.txt"]}),
