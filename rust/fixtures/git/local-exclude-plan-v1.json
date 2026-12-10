@@ -199,6 +199,42 @@
         "ignoreCase": true
       },
       "addition": ""
+    },
+    {
+      "name": "case-insensitive matching preserves the spelling inside a literal bracket list",
+      "request": {
+        "path": "builda.log",
+        "existingBase64": "L2J1aWxkYS5sb2cKIS9idWlsZCoubG9nCi9idWlsZFtBQl0ubG9nCg==",
+        "ignoreCase": true
+      },
+      "addition": "/builda.log\n"
+    },
+    {
+      "name": "case-insensitive matching keeps punctuation inside a mixed-case bracket range",
+      "request": {
+        "path": "build_.log",
+        "existingBase64": "L2J1aWxkXy5sb2cKIS9idWlsZFtBLXpdLmxvZwo=",
+        "ignoreCase": true
+      },
+      "addition": "/build_.log\n"
+    },
+    {
+      "name": "case-insensitive matching includes lowercase counterparts in an uppercase bracket range",
+      "request": {
+        "path": "buildb.log",
+        "existingBase64": "L2J1aWxkYi5sb2cKIS9idWlsZCoubG9nCi9idWlsZFtBLUNdLmxvZwo=",
+        "ignoreCase": true
+      },
+      "addition": ""
+    },
+    {
+      "name": "case-insensitive matching keeps the POSIX upper class effective",
+      "request": {
+        "path": "builda.log",
+        "existingBase64": "L2J1aWxkYS5sb2cKIS9idWlsZCoubG9nCi9idWlsZFtbOnVwcGVyOl1dLmxvZwo=",
+        "ignoreCase": true
+      },
+      "addition": ""
     }
   ],
   "invalid": [

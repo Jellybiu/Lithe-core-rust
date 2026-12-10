@@ -1,5 +1,7 @@
 //! Appending patterns to `.gitignore` and `.git/info/exclude`.
 
+mod case;
+
 use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use gix_ignore::glob::{pattern::Case, wildmatch::Mode};
@@ -120,13 +122,8 @@ pub fn local_exclude_plan_command(
     // Git trims unescaped trailing spaces on a file rule. Such a legacy rule
     // may ignore a different file, so it cannot stand in for the new rule.
     let legacy = (directory || !body.ends_with(' ')).then(|| escape_pattern(body, directory, true));
-    let case = if request.ignore_case {
-        Case::Fold
-    } else {
-        Case::Sensitive
-    };
     let needs_append = last_exact_rule(&existing, &pattern, legacy.as_deref())
-        .is_none_or(|line| is_overridden(&existing, line, body, directory, case));
+        .is_none_or(|line| is_overridden(&existing, line, body, directory, request.ignore_case));
     let addition = plan_addition(&existing, needs_append.then_some(pattern));
     Ok(serde_json::json!({ "addition": addition }))
 }
@@ -171,22 +168,29 @@ fn is_overridden(
     exact_line: usize,
     path: &str,
     directory: bool,
-    case: Case,
+    ignore_case: bool,
 ) -> bool {
     let basename = path.rfind('/').map(|index| index + 1);
+    let folded_path = ignore_case.then(|| path.as_bytes().to_ascii_lowercase());
+    let path = folded_path.as_deref().unwrap_or(path.as_bytes());
     gix_ignore::parse(existing, false)
         .filter(|(_, line, _)| *line > exact_line)
-        .filter(|(pattern, _, _)| {
-            pattern.matches_repo_relative_path(
-                path.as_bytes().into(),
-                basename,
-                Some(directory),
-                case,
-                Mode::NO_MATCH_SLASH_LITERAL,
-            )
+        .filter_map(|(mut pattern, _, _)| {
+            if ignore_case {
+                pattern.text = case::fold_pattern(pattern.text.as_ref())?.into();
+            }
+            pattern
+                .matches_repo_relative_path(
+                    path.into(),
+                    basename,
+                    Some(directory),
+                    Case::Sensitive,
+                    Mode::NO_MATCH_SLASH_LITERAL,
+                )
+                .then(|| pattern.is_negative())
         })
         .last()
-        .is_some_and(|(pattern, _, _)| pattern.is_negative())
+        .unwrap_or(false)
 }
 
 fn plan_addition(existing: &[u8], patterns: impl IntoIterator<Item = String>) -> String {
