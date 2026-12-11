@@ -1495,6 +1495,20 @@ and `details` the combined output; an existing message and details are kept.
 Other failures keep their codes, so hosts must not match stderr themselves.
 Samples: `rust/fixtures/git/authentication-failure-v1.json`.
 
+A push runs `git push --porcelain`. When it fails and its standard output
+reports a refused ref (`!\t<from>:<to>\t[<status>] (<reason>)`), the
+response gets `operationError.code = "git_push_rejected"` and
+`pushRejection: { reason, updatable, detail? }`. The pushed branch's line is
+read, or the first refused ref when only something else, such as a tag, was
+refused. `reason` is `fetchFirst` or `nonFastForward` (the remote branch has
+commits the pushed commit lacks), `staleInfo` (a `--force-with-lease` push
+found the remote branch elsewhere), `remoteRejected` (a hook or protection rule
+refused it), or `other`. `updatable` is true only for the pushed branch with
+`fetchFirst` or `nonFastForward`: the host may then offer `pushUpdate`.
+`detail` is Git's or the remote's parenthesized explanation, shown as it is.
+`message` is a safe English fallback and `details` the combined output.
+Samples: `rust/fixtures/git/push-rejection-v1.json`.
+
 `git.remoteUrl` accepts `{ root, remote }` and returns `{ url: string | null }`.
 It uses the internal configuration-read path: a missing key is successful and
 produces no command row. Invalid requests and real access/executable failures
@@ -1810,12 +1824,12 @@ See the [shared fixture](../fixtures/git/local-exclude-plan-v1.json).
 `reset`, `undoCommit`, `editCommitMessage`, `deleteCommit`, `squashCommits`, `createBranch`, `publishBranch`,
 `renameBranch`, `setUpstream`, `unsetUpstream`, `deleteBranch`, `updateBranch`, `merge`, `rebase`, `createWorktree`,
 `removeWorktree`, `lockWorktree`, `unlockWorktree`, `repairWorktrees`, `pruneWorktrees`,
-`fetch`, `pull`, `push`, `checkout`, `checkoutAndRebase`, `checkoutRevision`, `clone`, `stashPush`,
+`fetch`, `pull`, `push`, `pushUpdate`, `checkout`, `checkoutAndRebase`, `checkoutRevision`, `clone`, `stashPush`,
 `stashApply`, `stashPop`, `stashDrop`, `deleteRemoteBranch`, `operationContinue`,
 `operationAbort`, `operationSkip`, `createTag`, and `deleteTag`. Optional fields are `paths`, `reference`, `referenceKind`,
 `gitReference`, `revision`, `revisions`, `name`, `message`, `lightweight`, `signed`, `remote`, `destination`, `mode`,
 `includeUntracked`, `checkout`, `amend`, `author`, `signOff`, `force`, `pushTags`, `expectedPush`, `autoStash`,
-`worktreeMode`, `noCheckout`, `expectedBranch`, `expectedState`, and `renameSources`.
+`worktreeMode`, `noCheckout`, `expectedBranch`, `expectedState`, `keepLocalCommits`, and `renameSources`.
 The four history actions require the reviewed `expectedState` described below.
 `renameSources` is a nonempty subset of `paths` accepted only with `discardAll`.
 Omission keeps the existing discard behavior. When supplied, the writer checks
@@ -1837,6 +1851,55 @@ existing clients. Hosts should also recheck the selected worktree after Fetch an
 before invoking the guarded update, reporting `state-changed` if the checkout changed while
 the request was waiting. The lease serializes Lithe writes, not external Git
 clients; the final check reduces the gap and is not an external checkout lock.
+
+`pushUpdate` updates the checked-out branch whose push was rejected as
+`updatable`, then pushes it again, all under one writer lease. It requires the
+local branch as `gitReference` and `mode` `merge` or `rebase`, and accepts
+`autoStash`, `pushTags`, `pushTarget`, `checkSubmodules`, and
+`keepLocalCommits`. Core fails with `invalid_request` before changing anything
+when `mode` is missing or another value, when `keepLocalCommits` is set with
+`rebase` (another repository's unpushed commit records the local commits, which
+a rebase would replace), when the branch is not checked out, when a merge,
+rebase, cherry-pick, or revert is in progress, or when a divergent destination
+has no `pushTarget`. It then resolves the push destination like `push` and
+fetches only that branch into its remote-tracking ref
+(`fetch --no-tags --no-prune --no-prune-tags <r> +refs/heads/<b>:refs/remotes/<r>/<b>`),
+so no tag is followed and `fetch.prune` or `fetch.pruneTags` cannot remove
+local refs. Unless the branch already contains the fetched commit, it runs
+`merge --no-edit --no-overwrite-ignore` (titled `Merge remote-tracking branch '<r>/<b>'`)
+or `rebase` onto that remote-tracking ref, which conflict markers then name.
+Before integrating it stops with `invalid_request`, changing nothing, when
+local tracked changes exist without `autoStash`; when the integration would
+write a path the checked-out branch does not track over an ignored file in the
+working tree (`details` lists the paths); or when the checked-out branch or the operation
+state changed after the request was checked, for example by Git in a terminal
+during the Fetch. Git would overwrite those ignored files without asking (a
+merge commit ignores `--no-overwrite-ignore`) and autostash never saves them.
+For `rebase` every path the remote branch tracks counts, because Git checks
+that branch out before replaying local commits. For `merge` only the paths the
+merge result adds count, computed with `merge-tree --write-tree`, so a file a
+local commit stopped tracking is kept unless the remote changed it too.
+`merge-tree` reads the `merge.*` configuration but not
+`branch.<name>.mergeOptions`; when that is set, or Git is older than 2.38 and
+cannot compute the result, the remote branch's paths count as well, since a
+merge without rename detection writes only paths that branch tracks. `autoStash` passes Git's `--autostash`, so Git keeps the stash
+through a conflict and restores it when the operation is continued or aborted.
+A failed Fetch or integration returns Git's own result and exit code, including
+an integration Git refuses before any conflict, such as one that would
+overwrite an untracked file. An integration stopped by conflicts
+returns `pushUpdate: { outcome: "conflicts", operation }` with the
+`git.operationState` shape, and nothing is pushed. The host lets the user
+resolve them and complete the operation with `operationContinue`, then sends the
+same `pushUpdate`, which finds the fetched commit already contained and only
+pushes. Nothing is pushed either while paths are unmerged outside an operation:
+Git completes a merge or rebase and then may fail to restore the autostash,
+exiting zero with the user's changes conflicted and the stash entry kept. That
+returns a nonzero `exitCode` with `pushUpdate: { outcome: "unresolvedConflicts",
+operation }` (an empty `kind`), plus `stashRestore` naming the kept entry when
+this request's autostash produced it; once the paths are resolved, the same
+`pushUpdate` pushes. A successful push returns `pushUpdate: { outcome: "pushed" }`; a push
+refused again returns `git_push_rejected`, and the host asks before trying
+again rather than looping.
 
 The core validates pathspecs, revisions, branch names, references, reset modes,
 stash references, and operation-specific required fields before invoking Git.
@@ -2233,10 +2296,12 @@ string or `null`, numeric `ahead` and `behind` counts, `diverged`, and
 `hasLocalChanges`. It reads the existing tracking reference without fetching;
 `diverged` is true only when both counts are non-zero. `hasLocalChanges` checks
 tracked changes and excludes untracked files. A branch with no configured
-upstream returns `null`, zero counts, and false for both booleans.
+upstream returns `null`, zero counts, and `diverged: false`, and still reports
+`hasLocalChanges` and `configuredStrategy`.
 `configuredStrategy` is `"rebase"` when `pull.rebase` is true, `"ffOnly"` when
 `pull.ff` is `only`, `"merge"` when `pull.ff` or `pull.rebase` is false, and
-`null` when Git is not configured for a strategy.
+`null` when Git is not configured for a strategy. `branch.<name>.rebase` of the
+checked-out branch replaces `pull.rebase` when set, as it does for `git pull`.
 
 `git.updatePlan` is a pure planner; it never starts Git. `{ "stage": "route",
 "branch": { "fullName", "upstream", "isCurrent" }, "worktrees": [{ "path",
@@ -2250,7 +2315,15 @@ The strategy is the user's choice, else the preflight's `configuredStrategy`,
 else `ffOnly`; a diverged history that would need `ffOnly` asks when
 `interactive` and is refused otherwise. `{ "stage": "defaultStrategy",
 "preflight", "fastForwardPossible" }` returns the strategy a Pull dialog
-preselects. `rust/fixtures/git/update-plan-v1.json` defines the rules.
+preselects. `{ "stage": "pushRejected", "preflight", "branchCheckedOut",
+"keepLocalCommits"?, "autoUpdate"? }` plans the Update after a push rejected as
+`updatable`: `blocked` (`notCheckedOut`), `confirmPushUpdate` with the
+`strategies` to offer (`merge` alone when `keepLocalCommits`), the
+`defaultStrategy` to preselect (the configured one when offered, else `merge`)
+and `autoStash` (tracked local changes will be stashed), or `pushUpdate` with
+the strategy to run at once. It asks unless `autoUpdate` is set, and even then
+when local changes would be stashed or a configured `rebase` is not offered.
+`rust/fixtures/git/update-plan-v1.json` defines the rules.
 
 `git.historyWindow` is a pure planner over commit identities in display order.
 `refreshPlan` returns the first-page `limit`: with `preserveLoaded` it is at
