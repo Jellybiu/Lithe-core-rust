@@ -4109,3 +4109,24 @@ fn muting_empties_every_breakpoint_kind_and_children_inherit_it() {
     assert_eq!(unmuted[3].1["breakpoints"], json!([{"line": 4}]));
     assert_eq!(unmuted.len(), 4);
 }
+
+#[test]
+fn deferred_variable_hint_survives_inspection_without_changing_plain_rows() {
+    let result = normalize_inspection(
+        DebugInspectKind::Variables,
+        &json!({"variables":[
+            {"name":"item","value":"Box","variablesReference":17,"presentationHint":{"lazy":true}},
+            {"name":"size","value":"1","variablesReference":0},
+            {"name":"other","value":"2","presentationHint":{"lazy":false}}
+        ]}),
+        &DebugSteppingFilters::default(),
+        "/workspace",
+    )
+    .unwrap();
+    let rows = serde_json::to_value(result).unwrap();
+    let rows = &rows["variables"];
+    assert_eq!(rows[0]["lazy"], true);
+    assert_eq!(rows[0]["variablesReference"], 17);
+    assert!(rows[1].get("lazy").is_none());
+    assert!(rows[2].get("lazy").is_none());
+}

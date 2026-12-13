@@ -406,6 +406,7 @@ pub(crate) fn normalize_inspection(
         }),
         DebugInspectKind::Evaluate => Ok(DebugOperationResult::Evaluate {
             variable: DebugVariable {
+                lazy: needs_resolution(body),
                 name: body
                     .get("evaluateName")
                     .and_then(Value::as_str)
@@ -659,8 +660,15 @@ fn parse_scope(value: &Value) -> Option<DebugScope> {
     })
 }
 
+// Scopes have string hints, but values use a structured DAP presentation hint.
+fn needs_resolution(item: &Value) -> bool {
+    item.get("presentationHint")
+        .is_some_and(|hint| bool_field(hint, "lazy"))
+}
+
 fn parse_variable(value: &Value) -> Option<DebugVariable> {
     Some(DebugVariable {
+        lazy: needs_resolution(value),
         name: value.get("name")?.as_str()?.to_string(),
         value: value.get("value")?.as_str()?.to_string(),
         r#type: string_field(value, "type"),
