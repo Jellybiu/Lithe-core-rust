@@ -4130,3 +4130,31 @@ fn deferred_variable_hint_survives_inspection_without_changing_plain_rows() {
     assert!(rows[1].get("lazy").is_none());
     assert!(rows[2].get("lazy").is_none());
 }
+
+#[test]
+fn indexed_edit_suggestions_require_matching_simple_accessors() {
+    let rows = [
+        "a[0]",
+        "xs.get(0)",
+        "a[1]",
+        "run().get(0)",
+        "a[0]; run()",
+        "a.get(foo)",
+        "this.xs.get(0)",
+    ]
+    .map(|expr| json!({"name":"0","value":"1","evaluateName":expr}));
+    let result = normalize_inspection(
+        DebugInspectKind::Variables,
+        &json!({"variables":rows}),
+        &DebugSteppingFilters::default(),
+        "/workspace",
+    )
+    .unwrap();
+    let result = serde_json::to_value(result).unwrap();
+    let rows = result["variables"].as_array().unwrap();
+    assert_eq!(rows[0]["editSuggestion"], json!(["a[0] = ", ""]));
+    assert_eq!(rows[1]["editSuggestion"], json!(["xs.set(0, ", ")"]));
+    assert!(rows[2..]
+        .iter()
+        .all(|row| row.get("editSuggestion").is_none()));
+}
