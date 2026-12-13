@@ -367,6 +367,39 @@ pub struct SessionFilter {
     pub offset: u64,
     /// Sessions to list, at most [`MAX_SESSIONS_PAGE`].
     pub limit: usize,
+    /// The sessions the user archived, as [`archived_key`] makes them; what
+    /// `archive` does with them.
+    pub archived: Vec<String>,
+    /// Whether archived sessions are listed.
+    pub archive: ArchiveView,
+}
+
+/// Which of the archived sessions of a [`SessionFilter`] it selects.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ArchiveView {
+    /// Every session, archived or not.
+    #[default]
+    All,
+    /// Only the sessions not archived.
+    Hide,
+    /// Only the archived sessions.
+    Only,
+}
+
+impl ArchiveView {
+    fn code(self) -> i64 {
+        match self {
+            ArchiveView::All => 0,
+            ArchiveView::Hide => 1,
+            ArchiveView::Only => 2,
+        }
+    }
+}
+
+/// The key of an archived session in [`SessionFilter::archived`]: the agent
+/// key and the session ID, joined by the unit separator, which neither holds.
+pub fn archived_key(agent: &str, session_id: &str) -> String {
+    format!("{agent}\u{1f}{session_id}")
 }
 
 /// The order of [`SessionStore::sessions`]. Sessions without the time come
@@ -498,6 +531,20 @@ pub struct ThreadEntry {
     pub title: Option<(String, ByteRange)>,
 }
 
+/// Most files [`SessionStore::session_files`] answers for one session.
+pub const MAX_SESSION_FILES: usize = 256;
+
+/// One file that records a session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionFile {
+    /// The file's path, as the agent's session source found it.
+    pub path: String,
+    /// How many other sessions the file records, the session's own subagents
+    /// left out.
+    pub other_sessions: u64,
+}
+
 /// The sessions a [`SessionFilter`] selects, before its order and page, one
 /// row per session: the copy the other fields come from. Parameters: `?1`
 /// agents, `?2` cwd, `?3` active since, `?4` session ID, `?5` the
@@ -529,6 +576,9 @@ macro_rules! selected_sessions {
                               WHERE cwd = d.value
                                  OR substr(cwd, 1, length(d.value) + 1)
                                     IN (d.value || '/', d.value || char(92))))
+              AND (?7 = 0
+                   OR (agent || char(31) || session_id IN (SELECT value FROM json_each(?6)))
+                      = (?7 = 2))
         )"
     };
 }
@@ -821,10 +871,10 @@ impl SessionStore {
                    first_started_ms, last_updated_ms, agent_version, title_start, title_end,
                    cursor_offset, file_id, generation
             FROM selected
-            ORDER BY CASE WHEN ?6 = 1 THEN first_started_ms
+            ORDER BY CASE WHEN ?8 = 1 THEN first_started_ms
                           ELSE COALESCE(last_updated_ms, first_started_ms) END DESC NULLS LAST,
                      agent, session_id
-            LIMIT ?7 OFFSET ?8"
+            LIMIT ?9 OFFSET ?10"
         );
         let list = |error| sql_error("Could not list agent sessions", error);
         let limit = filter.limit.min(MAX_SESSIONS_PAGE);
@@ -838,6 +888,8 @@ impl SessionStore {
                         filter.active_since_ms,
                         filter.session_id,
                         directories_json(&filter.cwd_under)?,
+                        archived_json(&filter.archived)?,
+                        filter.archive.code(),
                         i64::from(filter.order == SessionOrder::Started),
                         limit,
                         filter.offset
@@ -935,11 +987,12 @@ impl SessionStore {
             FROM selected
             GROUP BY cwd
             ORDER BY active DESC NULLS LAST, cwd
-            LIMIT ?6"
+            LIMIT ?8"
         );
         let count = |error| sql_error("Could not count agent sessions", error);
         let agents = agents_json(&filter.agents)?;
         let directories = directories_json(&filter.cwd_under)?;
+        let archived = archived_json(&filter.archived)?;
         let total = self
             .connection
             .prepare_cached(TOTAL)
@@ -950,7 +1003,9 @@ impl SessionStore {
                     filter.cwd,
                     filter.active_since_ms,
                     filter.session_id,
-                    directories
+                    directories,
+                    archived,
+                    filter.archive.code()
                 ],
                 |row| row.get(0),
             )
@@ -964,6 +1019,8 @@ impl SessionStore {
                     filter.active_since_ms,
                     filter.session_id,
                     directories,
+                    archived,
+                    filter.archive.code(),
                     MAX_SESSION_GROUPS + 1
                 ],
                 |row| {
@@ -1299,6 +1356,40 @@ impl SessionStore {
             )
             .optional()
             .map_err(|error| sql_error("Could not read the agent session cache", error))
+    }
+
+    /// The files of `agent` that record `session_id`, by path, each with how
+    /// many other sessions it records: sessions that are not the session's own
+    /// subagents. At most [`MAX_SESSION_FILES`].
+    pub fn session_files(
+        &self,
+        agent: &str,
+        session_id: &str,
+    ) -> Result<Vec<SessionFile>, CoreError> {
+        check_caller_id("agent", agent)?;
+        const SQL: &str = "
+            SELECT f.path,
+                   (SELECT COUNT(*) FROM sessions o
+                    WHERE o.file_id = f.id AND o.session_id != ?2
+                      AND (o.parent_session_id IS NULL OR o.parent_session_id != ?2))
+            FROM sessions s JOIN files f ON f.id = s.file_id
+            WHERE f.agent = ?1 AND s.session_id = ?2
+            ORDER BY f.path
+            LIMIT ?3";
+        let read = |error| sql_error("Could not read the agent session cache", error);
+        let mut statement = self.connection.prepare_cached(SQL).map_err(read)?;
+        let rows = statement
+            .query_map(
+                params![agent, session_id, MAX_SESSION_FILES as i64],
+                |row| {
+                    Ok(SessionFile {
+                        path: row.get(0)?,
+                        other_sessions: row.get::<_, i64>(1)?.max(0) as u64,
+                    })
+                },
+            )
+            .map_err(read)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(read)
     }
 
     /// The threads the files of `agent` describe for `session_id`, merged per
@@ -2036,6 +2127,12 @@ fn directories_json(directories: &[String]) -> Result<String, CoreError> {
         .collect();
     serde_json::to_string(&trimmed)
         .map_err(|_| CoreError::new(ErrorCode::Unknown, "Could not encode the directory filter"))
+}
+
+/// The keys of [`SessionFilter::archived`] as a JSON array.
+fn archived_json(archived: &[String]) -> Result<String, CoreError> {
+    serde_json::to_string(archived)
+        .map_err(|_| CoreError::new(ErrorCode::Unknown, "Could not encode the archived sessions"))
 }
 
 fn optional_range(start: Option<u64>, end: Option<u64>) -> Option<ByteRange> {
