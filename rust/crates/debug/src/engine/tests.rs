@@ -4132,6 +4132,27 @@ fn deferred_variable_hint_survives_inspection_without_changing_plain_rows() {
 }
 
 #[test]
+fn deferred_evaluation_preserves_lazy_hint_without_suggesting_an_edit() {
+    let result = normalize_inspection(
+        DebugInspectKind::Evaluate,
+        &json!({
+            "result": "Box",
+            "evaluateName": "xs.get(0)",
+            "variablesReference": 17,
+            "presentationHint": {"lazy": true}
+        }),
+        &DebugSteppingFilters::default(),
+        "/workspace",
+    )
+    .unwrap();
+    let evaluation = serde_json::to_value(result).unwrap();
+    let variable = &evaluation["variable"];
+    assert_eq!(variable["lazy"], true);
+    assert_eq!(variable["variablesReference"], 17);
+    assert!(variable.get("editSuggestion").is_none());
+}
+
+#[test]
 fn indexed_edit_suggestions_require_matching_simple_accessors() {
     let rows = [
         "a[0]",
