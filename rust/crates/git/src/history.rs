@@ -858,6 +858,9 @@ struct HistorySession {
     /// Prevents a continuation from silently switching traversal policies.
     order: HistoryOrder,
     child: Option<Child>,
+    /// Simulates a failed wait without spawning or reaping an OS process.
+    #[cfg(test)]
+    wait_error: Option<std::io::Error>,
     receiver: Option<Receiver<HistoryStreamMessage>>,
     stdout_reader: Option<JoinHandle<()>>,
     stderr_reader: Option<JoinHandle<Vec<u8>>>,
@@ -1068,6 +1071,8 @@ impl HistorySession {
                 order,
                 remote: Some(remote),
                 child: None,
+                #[cfg(test)]
+                wait_error: None,
                 receiver: None,
                 stdout_reader: None,
                 stderr_reader: None,
@@ -1116,6 +1121,8 @@ impl HistorySession {
             reference,
             order,
             child: Some(child),
+            #[cfg(test)]
+            wait_error: None,
             receiver: Some(receiver),
             stdout_reader: Some(stdout_reader),
             stderr_reader: Some(stderr_reader),
@@ -1281,7 +1288,7 @@ impl HistorySession {
             }
             return Ok(());
         }
-        let status = if let Some(mut child) = self.child.take() {
+        let wait_result = self.child.take().map(|mut child| {
             if terminate {
                 if let Err(error) = child.kill() {
                     // An already reaped child is expected; other cleanup failures are distinct.
@@ -1295,22 +1302,24 @@ impl HistorySession {
                     }
                 }
             }
-            match child.wait() {
-                Ok(status) => status,
-                Err(error) => {
-                    let error = CoreError::new(
-                        ErrorCode::ProcessFailed,
-                        "Could not read Git history status",
-                    )
-                    .with_details(error.to_string());
-                    if let Some(trace) = trace {
-                        trace.finish(Some(&error));
-                    }
-                    return Err(error);
+            child.wait()
+        });
+        #[cfg(test)]
+        let wait_result = wait_result.or_else(|| self.wait_error.take().map(Err));
+        let status = match wait_result {
+            None => return Ok(()),
+            Some(Ok(status)) => status,
+            Some(Err(error)) => {
+                let error = CoreError::new(
+                    ErrorCode::ProcessFailed,
+                    "Could not read Git history status",
+                )
+                .with_details(error.to_string());
+                if let Some(trace) = trace {
+                    trace.finish(Some(&error));
                 }
+                return Err(error);
             }
-        } else {
-            return Ok(());
         };
         if let Some(reader) = self.stdout_reader.take() {
             if reader.join().is_err() {
@@ -2462,6 +2471,7 @@ mod tests {
             reference: None,
             order: super::HistoryOrder::default(),
             child: None,
+            wait_error: None,
             receiver: None,
             stdout_reader: None,
             stderr_reader: None,
@@ -2473,6 +2483,23 @@ mod tests {
             finished: true,
             trace: None,
         }
+    }
+
+    #[test]
+    fn dropping_a_history_session_logs_a_failed_wait_once() {
+        let mut session = finished_session("wait-error", Instant::now());
+        session.finished = false;
+        session.wait_error = Some(std::io::Error::other("simulated wait failure"));
+
+        let ((), events) = lithe_diagnostics::core_events::capture::run(false, || drop(session));
+        let mut failures = events
+            .iter()
+            .filter(|event| event.event == "vcs.history.cleanup_failed");
+        let failure = failures.next().expect("failed wait must be logged");
+        assert_eq!(failure.fields["stage"], "wait");
+        assert_eq!(failure.fields["error_code"], "process_failed");
+        assert_eq!(failure.fields["error_domain"], "core");
+        assert!(failures.next().is_none(), "cleanup failure logged twice");
     }
 
     #[test]
